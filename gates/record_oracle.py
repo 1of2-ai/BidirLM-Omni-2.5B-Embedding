@@ -66,31 +66,48 @@ def main() -> None:
     npz_arrays: dict[str, np.ndarray] = {}
     oracle_items: list[dict[str, Any]] = []
 
-    # 1. Record per-image vision tower + DeepStack outputs (FP32 cast from BF16)
+    # 1. Record per-image vision tower + DeepStack outputs in authoritative FP32
+    #    (matching H2O-Lightning-4B G1: BF16 ViT loses precision in blocks 10-23 where residuals reach 2800+)
     vision_meta: dict[str, Any] = {}
+    visual_fp32 = model.visual.to(device="cpu", dtype=torch.float32)
     for img_name, rel_path in images_map.items():
         pil = Image.open(ROOT / rel_path).convert("RGB")
         img_in = proc.image_processor(images=pil, return_tensors="pt")
-        pv = img_in["pixel_values"].to(device=device, dtype=torch.bfloat16)
-        grid = img_in["image_grid_thw"].to(device=device)
+        # Also evaluate exact Pillow BICUBIC patches matching Metal's GPU Pillow kernel
+        thw = img_in["image_grid_thw"][0].tolist()
+        out_w, out_h = thw[2] * 16, thw[1] * 16
+        pil_res = np.asarray(pil.resize((out_w, out_h), Image.Resampling.BICUBIC), dtype=np.float32)
+        norm = (pil_res / 255.0 - 0.5) * 2.0
+        gh, gw = thw[1] // 2, thw[2] // 2
+        patches = np.zeros((thw[1] * thw[2], 1536), dtype=np.float32)
+        for bh in range(gh):
+            for bw in range(gw):
+                for mh in range(2):
+                    for mw in range(2):
+                        pidx = ((bh * gw + bw) * 4) + (mh * 2 + mw)
+                        y0, x0 = bh * 32 + mh * 16, bw * 32 + mw * 16
+                        blk = np.transpose(norm[y0 : y0 + 16, x0 : x0 + 16, :], (2, 0, 1))
+                        patches[pidx] = np.stack([blk, blk], axis=1).reshape(-1)
+        pv = torch.from_numpy(patches)
+        grid = img_in["image_grid_thw"].cpu()
         with torch.no_grad():
-            vis_out, ds_list = model.visual(pv, grid_thw=grid)
-        vis_np = vis_out.float().cpu().numpy()
-        npz_arrays[f"vis_pv__{img_name}"] = img_in["pixel_values"].float().numpy()
+            vis_out, ds_list = visual_fp32(pv, grid_thw=grid)
+        vis_np = vis_out.float().numpy()
+        npz_arrays[f"vis_pv__{img_name}"] = patches
         npz_arrays[f"vis_emb__{img_name}"] = vis_np
         for di, dfeat in enumerate(ds_list):
-            npz_arrays[f"vis_ds{di}__{img_name}"] = dfeat.float().cpu().numpy()
-        thw = grid[0].cpu().tolist()
+            npz_arrays[f"vis_ds{di}__{img_name}"] = dfeat.float().numpy()
         vision_meta[img_name] = {
             "src_wh": [pil.width, pil.height],
             "grid_thw": thw,
-            "resized_wh": [thw[2] * 16, thw[1] * 16],
+            "resized_wh": [out_w, out_h],
             "num_patches": int(thw[0] * thw[1] * thw[2]),
             "num_tokens": int(vis_np.shape[0]),
             "num_deepstack_taps": len(ds_list),
             "emb_norm_mean": float(np.linalg.norm(vis_np, axis=-1).mean()),
         }
-        print(f"  [vision] {img_name}: {pil.width}x{pil.height} -> {thw} ({vis_np.shape[0]} tok, {len(ds_list)} DS taps)")
+        print(f"  [vision FP32] {img_name}: {pil.width}x{pil.height} -> {thw} ({vis_np.shape[0]} tok, {len(ds_list)} DS taps)")
+    model.visual.to(device=device, dtype=torch.bfloat16)
 
     # 2. Record per-audio Whisper log-mel + audio tower outputs
     audio_meta: dict[str, Any] = {}

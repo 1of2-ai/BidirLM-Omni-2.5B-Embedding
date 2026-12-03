@@ -1,0 +1,16 @@
+{
+  "cold_load_ms": 1326.7,
+  "workloads": {
+    "text_short": 22.26,
+    "text_medium": 51.83,
+    "text_long": 184.09,
+    "batch_text_16x_medium_total": 527.47,
+    "batch_text_16x_medium_per_item": 32.97,
+    "img_256x256": 86.92,
+    "img_640x360": 183.71,
+    "img_1280x736": 898.63,
+    "audio_2s": 47.34,
+    "audio_5p2s": 64.02,
+    "audio_9p5s": 78.55
+  }
+}

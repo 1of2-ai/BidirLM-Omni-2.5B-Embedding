@@ -1,0 +1,100 @@
+{
+  "pass": true,
+  "worst_img_cos": 0.999911,
+  "worst_row_cos": 0.996078,
+  "worst_ds0_cos": 0.999999,
+  "worst_ds1_cos": 0.999817,
+  "images": {
+    "blue_256": {
+      "grid_thw": [
+        1,
+        16,
+        16
+      ],
+      "num_tokens": 64,
+      "gpu_ms": 17.78,
+      "emb_cos": 0.999993,
+      "worst_row_cos": 0.999873,
+      "ds0_cos": 1.0,
+      "ds1_cos": 0.999992
+    },
+    "highres_1280x736": {
+      "grid_thw": [
+        1,
+        46,
+        80
+      ],
+      "num_tokens": 920,
+      "gpu_ms": 302.32,
+      "emb_cos": 0.999942,
+      "worst_row_cos": 0.996078,
+      "ds0_cos": 1.0,
+      "ds1_cos": 0.999817
+    },
+    "landscape_640x360": {
+      "grid_thw": [
+        1,
+        22,
+        40
+      ],
+      "num_tokens": 220,
+      "gpu_ms": 54.96,
+      "emb_cos": 0.999991,
+      "worst_row_cos": 0.999135,
+      "ds0_cos": 1.0,
+      "ds1_cos": 0.999987
+    },
+    "portrait_360x640": {
+      "grid_thw": [
+        1,
+        40,
+        22
+      ],
+      "num_tokens": 220,
+      "gpu_ms": 54.8,
+      "emb_cos": 0.99999,
+      "worst_row_cos": 0.999792,
+      "ds0_cos": 1.0,
+      "ds1_cos": 0.999999
+    },
+    "red_256": {
+      "grid_thw": [
+        1,
+        16,
+        16
+      ],
+      "num_tokens": 64,
+      "gpu_ms": 17.66,
+      "emb_cos": 0.999994,
+      "worst_row_cos": 0.999904,
+      "ds0_cos": 1.0,
+      "ds1_cos": 0.999997
+    },
+    "small_100x100": {
+      "grid_thw": [
+        1,
+        16,
+        16
+      ],
+      "num_tokens": 64,
+      "gpu_ms": 17.63,
+      "emb_cos": 0.999958,
+      "worst_row_cos": 0.999575,
+      "ds0_cos": 0.999999,
+      "ds1_cos": 0.99997
+    },
+    "square_448": {
+      "grid_thw": [
+        1,
+        28,
+        28
+      ],
+      "num_tokens": 196,
+      "gpu_ms": 50.38,
+      "emb_cos": 0.999911,
+      "worst_row_cos": 0.998392,
+      "ds0_cos": 0.999999,
+      "ds1_cos": 0.999936
+    }
+  }
+}

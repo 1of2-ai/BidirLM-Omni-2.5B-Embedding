@@ -202,25 +202,23 @@ public enum WhisperMel {
             }
         }
 
-        // Exact 400-pt windowed DFT via AMX-accelerated BLAS:
+        // Exact 400-pt windowed DFT via Accelerate vDSP_mmul (zero deprecation warnings):
         // Re [201, T] = cosBasis [201, 400] @ framesMat [400, T]
         // Im [201, T] = sinBasis [201, 400] @ framesMat [400, T]
         var re = [Float](repeating: 0, count: nFreqBins * T)
         var im = [Float](repeating: 0, count: nFreqBins * T)
         let tab = Self.tables
-        cblas_sgemm(
-            CblasRowMajor, CblasNoTrans, CblasNoTrans,
-            Int32(nFreqBins), Int32(T), Int32(nFFT),
-            1.0, tab.cosBasis, Int32(nFFT),
-            framesMat, Int32(T),
-            0.0, &re, Int32(T)
+        vDSP_mmul(
+            tab.cosBasis, 1,
+            framesMat, 1,
+            &re, 1,
+            vDSP_Length(nFreqBins), vDSP_Length(T), vDSP_Length(nFFT)
         )
-        cblas_sgemm(
-            CblasRowMajor, CblasNoTrans, CblasNoTrans,
-            Int32(nFreqBins), Int32(T), Int32(nFFT),
-            1.0, tab.sinBasis, Int32(nFFT),
-            framesMat, Int32(T),
-            0.0, &im, Int32(T)
+        vDSP_mmul(
+            tab.sinBasis, 1,
+            framesMat, 1,
+            &im, 1,
+            vDSP_Length(nFreqBins), vDSP_Length(T), vDSP_Length(nFFT)
         )
 
         // Power spectrum |X|^2 = Re^2 + Im^2 [201, T]
@@ -233,12 +231,11 @@ public enum WhisperMel {
 
         // Mel projection: mel [128, T] = melFiltersT [128, 201] @ power [201, T]
         var mel = [Float](repeating: 0, count: nMels * T)
-        cblas_sgemm(
-            CblasRowMajor, CblasNoTrans, CblasNoTrans,
-            Int32(nMels), Int32(T), Int32(nFreqBins),
-            1.0, tab.melFiltersT, Int32(nFreqBins),
-            power, Int32(T),
-            0.0, &mel, Int32(T)
+        vDSP_mmul(
+            tab.melFiltersT, 1,
+            power, 1,
+            &mel, 1,
+            vDSP_Length(nMels), vDSP_Length(T), vDSP_Length(nFreqBins)
         )
 
         // log10(max(mel, 1e-10)), dynamic range clamp (max - 8.0), scale (x + 4.0) / 4.0

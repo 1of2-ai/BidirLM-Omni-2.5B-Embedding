@@ -141,7 +141,9 @@ def package_bundle(model_dir: Path, compact: bool, out_dir: Path | None = None) 
         if p.exists():
             shutil.copy2(p, rec_dir / p.name)
 
-    # 4. NOTICE & bundle_manifest.json
+    # 4. LICENSE, NOTICE & bundle_manifest.json
+    if (ROOT / "LICENSE").exists():
+        shutil.copy2(ROOT / "LICENSE", rel / "LICENSE")
     notice = (
         f"{bundle_name} (Metal 4 / MPP, {recipe})\n"
         f"Licensed under the Apache License, Version 2.0.\n\n"

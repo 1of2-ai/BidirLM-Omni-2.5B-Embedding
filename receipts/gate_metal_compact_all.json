@@ -1,0 +1,381 @@
+{
+  "pass": true,
+  "profile": "Apple M4 Max [tier=dynamic_caching, scale=max, ws=107.5GiB, qmm=MPP-tiled, qmvMaxM=4, initMaxSeq=2048]",
+  "recipe": "affine_q4_q8_down8_g32",
+  "mmap_ms": 13.96,
+  "init_ms": 384.96,
+  "wall_total_s": 2.9,
+  "memory_bytes": {
+    "initial_audio_scratch": 0,
+    "initial_vision_scratch": 0,
+    "peak_audio_scratch": 112629248,
+    "peak_vision_scratch": 101920688,
+    "text_only_scratch": 68710144
+  },
+  "gate_m_g1_vision": null,
+  "gate_m_g2_audio": null,
+  "gate_m_g3_dev": {
+    "pass": true,
+    "count": 18,
+    "mean_cos": 0.99392,
+    "min_cos": 0.989513,
+    "min_item": "aud_short_0p5s",
+    "items": [
+      {
+        "id": "text_red",
+        "modality": "text",
+        "seq_len": 12,
+        "cosine_vs_bf16": 0.995977,
+        "norm_rel_err": 0.003165,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 25.89
+      },
+      {
+        "id": "text_blue",
+        "modality": "text",
+        "seq_len": 12,
+        "cosine_vs_bf16": 0.995603,
+        "norm_rel_err": 0.00254,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 13.57
+      },
+      {
+        "id": "text_bass",
+        "modality": "text",
+        "seq_len": 10,
+        "cosine_vs_bf16": 0.994773,
+        "norm_rel_err": 0.008639,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 13.81
+      },
+      {
+        "id": "text_high",
+        "modality": "text",
+        "seq_len": 11,
+        "cosine_vs_bf16": 0.994906,
+        "norm_rel_err": 0.002725,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 13.67
+      },
+      {
+        "id": "text_prompted",
+        "modality": "text",
+        "seq_len": 28,
+        "cosine_vs_bf16": 0.997014,
+        "norm_rel_err": 0.005212,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 18.49
+      },
+      {
+        "id": "text_short_edge",
+        "modality": "text",
+        "seq_len": 6,
+        "cosine_vs_bf16": 0.993206,
+        "norm_rel_err": 0.006972,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 13.53
+      },
+      {
+        "id": "text_multilingual",
+        "modality": "text",
+        "seq_len": 38,
+        "cosine_vs_bf16": 0.993845,
+        "norm_rel_err": 0.000475,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 22.36
+      },
+      {
+        "id": "text_long_500",
+        "modality": "text",
+        "seq_len": 549,
+        "cosine_vs_bf16": 0.995486,
+        "norm_rel_err": 0.002583,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 136.48
+      },
+      {
+        "id": "img_red_256",
+        "modality": "image",
+        "seq_len": 71,
+        "cosine_vs_bf16": 0.992739,
+        "norm_rel_err": 0.007046,
+        "vision_ms": 17.76,
+        "audio_ms": 0,
+        "backbone_ms": 33.64
+      },
+      {
+        "id": "img_blue_256",
+        "modality": "image",
+        "seq_len": 71,
+        "cosine_vs_bf16": 0.994165,
+        "norm_rel_err": 0.009648,
+        "vision_ms": 17.74,
+        "audio_ms": 0,
+        "backbone_ms": 33.52
+      },
+      {
+        "id": "img_landscape_640x360",
+        "modality": "image",
+        "seq_len": 227,
+        "cosine_vs_bf16": 0.993667,
+        "norm_rel_err": 0.004444,
+        "vision_ms": 54.91,
+        "audio_ms": 0,
+        "backbone_ms": 65.51
+      },
+      {
+        "id": "img_highres_1280x736",
+        "modality": "image",
+        "seq_len": 927,
+        "cosine_vs_bf16": 0.993181,
+        "norm_rel_err": 0.004122,
+        "vision_ms": 295.99,
+        "audio_ms": 0,
+        "backbone_ms": 220.29
+      },
+      {
+        "id": "aud_bass_80hz_2s",
+        "modality": "audio",
+        "seq_len": 32,
+        "cosine_vs_bf16": 0.99277,
+        "norm_rel_err": 0.003153,
+        "vision_ms": 0,
+        "audio_ms": 11.26,
+        "backbone_ms": 18.4
+      },
+      {
+        "id": "aud_high_7500hz_2s",
+        "modality": "audio",
+        "seq_len": 32,
+        "cosine_vs_bf16": 0.99411,
+        "norm_rel_err": 0.010079,
+        "vision_ms": 0,
+        "audio_ms": 11.03,
+        "backbone_ms": 18.4
+      },
+      {
+        "id": "aud_short_0p5s",
+        "modality": "audio",
+        "seq_len": 14,
+        "cosine_vs_bf16": 0.989513,
+        "norm_rel_err": 0.015797,
+        "vision_ms": 0,
+        "audio_ms": 10.2,
+        "backbone_ms": 13.59
+      },
+      {
+        "id": "aud_multiwindow_5p2s",
+        "modality": "audio",
+        "seq_len": 72,
+        "cosine_vs_bf16": 0.991219,
+        "norm_rel_err": 0.003876,
+        "vision_ms": 0,
+        "audio_ms": 13.27,
+        "backbone_ms": 33.86
+      },
+      {
+        "id": "mix_img_text",
+        "modality": "mixed",
+        "seq_len": 77,
+        "cosine_vs_bf16": 0.994742,
+        "norm_rel_err": 0.001838,
+        "vision_ms": 17.7,
+        "audio_ms": 0,
+        "backbone_ms": 33.6
+      },
+      {
+        "id": "mix_aud_text",
+        "modality": "mixed",
+        "seq_len": 40,
+        "cosine_vs_bf16": 0.993647,
+        "norm_rel_err": 0.001347,
+        "vision_ms": 0,
+        "audio_ms": 11.01,
+        "backbone_ms": 22.54
+      }
+    ]
+  },
+  "gate_m_g3_heldout": {
+    "pass": true,
+    "count": 11,
+    "mean_cos_all": 0.994004,
+    "mean_cos_native16k": 0.994158,
+    "min_cos_native16k": 0.991647,
+    "min_item_all": "aud_long_9p5s",
+    "items": [
+      {
+        "id": "text_ho_ui",
+        "modality": "text",
+        "seq_len": 18,
+        "cosine_vs_bf16": 0.995226,
+        "norm_rel_err": 0.002891,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 15.26
+      },
+      {
+        "id": "text_ho_geometry",
+        "modality": "text",
+        "seq_len": 21,
+        "cosine_vs_bf16": 0.99515,
+        "norm_rel_err": 0.005564,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 15.21
+      },
+      {
+        "id": "text_ho_chord",
+        "modality": "text",
+        "seq_len": 15,
+        "cosine_vs_bf16": 0.994824,
+        "norm_rel_err": 0.005733,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 13.52
+      },
+      {
+        "id": "text_ho_chirp",
+        "modality": "text",
+        "seq_len": 17,
+        "cosine_vs_bf16": 0.994386,
+        "norm_rel_err": 0.005012,
+        "vision_ms": 0,
+        "audio_ms": 0,
+        "backbone_ms": 15.23
+      },
+      {
+        "id": "img_portrait_360x640",
+        "modality": "image",
+        "seq_len": 227,
+        "cosine_vs_bf16": 0.995578,
+        "norm_rel_err": 0.00346,
+        "vision_ms": 53.6,
+        "audio_ms": 0,
+        "backbone_ms": 64.25
+      },
+      {
+        "id": "img_square_448",
+        "modality": "image",
+        "seq_len": 203,
+        "cosine_vs_bf16": 0.992743,
+        "norm_rel_err": 9.7e-05,
+        "vision_ms": 50.3,
+        "audio_ms": 0,
+        "backbone_ms": 64.14
+      },
+      {
+        "id": "img_small_100x100",
+        "modality": "image",
+        "seq_len": 71,
+        "cosine_vs_bf16": 0.993468,
+        "norm_rel_err": 0.002715,
+        "vision_ms": 17.64,
+        "audio_ms": 0,
+        "backbone_ms": 33.46
+      },
+      {
+        "id": "aud_long_9p5s",
+        "modality": "audio",
+        "seq_len": 126,
+        "cosine_vs_bf16": 0.991647,
+        "norm_rel_err": 0.008809,
+        "vision_ms": 0,
+        "audio_ms": 15.16,
+        "backbone_ms": 36.24
+      },
+      {
+        "id": "aud_resampled_44100hz_2s",
+        "modality": "audio",
+        "seq_len": 32,
+        "cosine_vs_bf16": 0.992464,
+        "norm_rel_err": 0.00203,
+        "vision_ms": 0,
+        "audio_ms": 11.27,
+        "backbone_ms": 18.69
+      },
+      {
+        "id": "mix_multi_img_text",
+        "modality": "mixed",
+        "seq_len": 144,
+        "cosine_vs_bf16": 0.994378,
+        "norm_rel_err": 0.007238,
+        "vision_ms": 35.58,
+        "audio_ms": 0,
+        "backbone_ms": 48.38
+      },
+      {
+        "id": "mix_trimodal",
+        "modality": "mixed",
+        "seq_len": 246,
+        "cosine_vs_bf16": 0.99418,
+        "norm_rel_err": 0.004354,
+        "vision_ms": 54.7,
+        "audio_ms": 10.36,
+        "backbone_ms": 65.68
+      }
+    ]
+  },
+  "cross_modal": {
+    "text_image_top1_ok": true,
+    "text_audio_top1_ok": true,
+    "max_ti_sim_drift": 0.014635,
+    "max_ta_sim_drift": 0.009764,
+    "text_image_sim": {
+      "text_red": {
+        "img_red_256": 0.677352,
+        "img_blue_256": 0.309987
+      },
+      "text_blue": {
+        "img_red_256": 0.405817,
+        "img_blue_256": 0.643181
+      },
+      "text_bass": {
+        "img_red_256": 0.14502,
+        "img_blue_256": 0.230625
+      },
+      "text_high": {
+        "img_red_256": 0.1407,
+        "img_blue_256": 0.182237
+      }
+    },
+    "text_audio_sim": {
+      "text_red": {
+        "aud_bass_80hz_2s": 0.000135,
+        "aud_high_7500hz_2s": 0.045469
+      },
+      "text_blue": {
+        "aud_bass_80hz_2s": 0.050093,
+        "aud_high_7500hz_2s": 0.069929
+      },
+      "text_bass": {
+        "aud_bass_80hz_2s": 0.540555,
+        "aud_high_7500hz_2s": 0.429518
+      },
+      "text_high": {
+        "aud_bass_80hz_2s": 0.402701,
+        "aud_high_7500hz_2s": 0.524925
+      }
+    }
+  },
+  "gate_m_g4_batch_and_determinism": {
+    "pass": true,
+    "repeat_bit_equal": true,
+    "packed_batch_min_cos": 0.999999,
+    "packed_batch_cos_vs_single": {
+      "aud_bass_80hz_2s": 1.0,
+      "img_red_256": 1.0,
+      "mix_img_text": 1.0,
+      "mix_trimodal": 1.0,
+      "text_long_500": 0.999999,
+      "text_red": 0.999999
+    }
+  }
+}

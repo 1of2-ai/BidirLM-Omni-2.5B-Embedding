@@ -1,0 +1,103 @@
+{
+  "file_size_bytes" : 2949791744,
+  "init_ms" : 392.47366700000003,
+  "mmap_ms" : 13.782459000000001,
+  "profile" : "Apple M4 Max [tier=dynamic_caching, scale=max, ws=107.5GiB, qmm=MPP-tiled, qmvMaxM=4, initMaxSeq=2048]",
+  "recipe" : "affine_q4_q8_down8_g32",
+  "scratch_bytes" : {
+    "audio_peak" : 112629248,
+    "text_only_backbone" : 68710144,
+    "vision_peak" : 101920688
+  },
+  "workloads" : [
+    {
+      "emb_per_sec" : 70.42315513340786,
+      "gpu_audio_p50_ms" : 0,
+      "gpu_backbone_p50_ms" : 13.899416662752628,
+      "gpu_vision_p50_ms" : 0,
+      "label" : "text_short",
+      "seq_len" : 12,
+      "wall_p50_ms" : 14.199875
+    },
+    {
+      "emb_per_sec" : 27.076331563218154,
+      "gpu_audio_p50_ms" : 0,
+      "gpu_backbone_p50_ms" : 36.483791656792164,
+      "gpu_vision_p50_ms" : 0,
+      "label" : "text_medium",
+      "seq_len" : 126,
+      "wall_p50_ms" : 36.932625000000002
+    },
+    {
+      "emb_per_sec" : 6.5699029461087273,
+      "gpu_audio_p50_ms" : 0,
+      "gpu_backbone_p50_ms" : 151.26799998688512,
+      "gpu_vision_p50_ms" : 0,
+      "label" : "text_long",
+      "seq_len" : 614,
+      "wall_p50_ms" : 152.20925000000003
+    },
+    {
+      "batch_size" : 16,
+      "emb_per_sec" : 35.375445405876576,
+      "gpu_backbone_total_p50_ms" : 449.41687499522232,
+      "label" : "batch_text_16x_medium",
+      "wall_per_item_ms" : 28.268195312500001,
+      "wall_total_p50_ms" : 452.29112500000002
+    },
+    {
+      "emb_per_sec" : 19.229937166180306,
+      "gpu_audio_p50_ms" : 0,
+      "gpu_backbone_p50_ms" : 33.648541662842035,
+      "gpu_vision_p50_ms" : 17.791041667805985,
+      "label" : "img_256x256",
+      "seq_len" : 71,
+      "wall_p50_ms" : 52.002250000000004
+    },
+    {
+      "emb_per_sec" : 8.4090763365438477,
+      "gpu_audio_p50_ms" : 0,
+      "gpu_backbone_p50_ms" : 64.581916667521,
+      "gpu_vision_p50_ms" : 53.563041670713574,
+      "label" : "img_640x360",
+      "seq_len" : 227,
+      "wall_p50_ms" : 118.91912500000001
+    },
+    {
+      "emb_per_sec" : 1.9072873930435665,
+      "gpu_audio_p50_ms" : 0,
+      "gpu_backbone_p50_ms" : 221.18416664307006,
+      "gpu_vision_p50_ms" : 301.94704164750874,
+      "label" : "img_1280x736",
+      "seq_len" : 927,
+      "wall_p50_ms" : 524.30483400000003
+    },
+    {
+      "emb_per_sec" : 33.912723165218246,
+      "gpu_audio_p50_ms" : 10.82749999477528,
+      "gpu_backbone_p50_ms" : 17.960666678845882,
+      "gpu_vision_p50_ms" : 0,
+      "label" : "audio_2s",
+      "seq_len" : 32,
+      "wall_p50_ms" : 29.487458
+    },
+    {
+      "emb_per_sec" : 21.34997697831982,
+      "gpu_audio_p50_ms" : 12.984250002773479,
+      "gpu_backbone_p50_ms" : 32.864291686564684,
+      "gpu_vision_p50_ms" : 0,
+      "label" : "audio_5p2s",
+      "seq_len" : 72,
+      "wall_p50_ms" : 46.83845800000001
+    },
+    {
+      "emb_per_sec" : 18.878269107385218,
+      "gpu_audio_p50_ms" : 15.242166671669111,
+      "gpu_backbone_p50_ms" : 36.346583336126059,
+      "gpu_vision_p50_ms" : 0,
+      "label" : "audio_9p5s",
+      "seq_len" : 126,
+      "wall_p50_ms" : 52.970958000000003
+    }
+  ]
+}

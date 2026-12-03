@@ -233,12 +233,10 @@ public final class MetalAudioEncoder: @unchecked Sendable {
         memcpy(tokChunkBuf!.contents(), tokChunk, T * 4)
         memcpy(tokPosBuf!.contents(), tokPos, T * 4)
 
-        // Build windowed attention tile descriptors from `windowStarts`
-        var segs = [(Int, Int)]()
-        for i in 0..<(packed.windowStarts.count - 1) {
-            segs.append((packed.windowStarts[i], packed.windowStarts[i + 1]))
-        }
-        let tiles = VarlenTileDesc.build(segments: segs, blockRows: 32)
+        // Upstream `BidirLMOmniModel.__init__` forces `audio_config._attn_implementation = "eager"` and
+        // `BidirLMOmniAudioEncoder.forward` calls `encoder_layer(hidden_states, cu_seqlens)` without an
+        // attention_mask, so upstream audio self-attention is full bidirectional across `[0, T)`.
+        let tiles = VarlenTileDesc.build(segments: [(0, T)], blockRows: 32)
         if tileDescBuf!.length < tiles.count * MemoryLayout<VarlenTileDesc>.stride {
             tileDescBuf = device.makeBuffer(length: tiles.count * MemoryLayout<VarlenTileDesc>.stride, options: .storageModeShared)!
         }
