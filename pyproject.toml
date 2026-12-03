@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bidirlm-omni-metal"
+version = "0.1.0"
+description = "Native Swift 6.4 + Metal 4 / MPP inference engine, weight packer, verification gates, and release bundler for BidirLM-Omni-2.5B-Embedding"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "torch>=2.7,<3.0",
+    "torchvision>=0.22",
+    "transformers>=5.5.0",
+    "sentence-transformers>=5.4.0",
+    "safetensors>=0.5,<1.0",
+    "huggingface-hub>=1.5,<2.0",
+    "numpy>=2.1,<3.0",
+    "pillow>=11.0",
+    "librosa>=0.10.0",
+    "soundfile>=0.12.0",
+    "scipy>=1.14.0",
+    "jinja2>=3.1",
+    "pyyaml>=6.0",
+    "pytest>=8.4",
+    "tqdm>=4.67",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bidirlm_metal"]
