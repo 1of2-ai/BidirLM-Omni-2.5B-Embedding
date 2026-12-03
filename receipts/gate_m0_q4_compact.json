@@ -1,0 +1,133 @@
+{
+  "recipe": "affine_q4_q8_down8_g32",
+  "quant_towers_int8": false,
+  "linear_counts": {
+    "int8_g32": 148,
+    "uint4_g32": 48,
+    "fp16": 0
+  },
+  "active_backbone_gib": 1.148,
+  "embed_gib": 0.29,
+  "vision_gib": 0.715,
+  "audio_gib": 0.591,
+  "est_file_gib": 2.744,
+  "dev_count": 18,
+  "mean_cosine": 0.99395,
+  "min_cosine": 0.989655,
+  "min_cosine_item": "aud_short_0p5s",
+  "max_ti_sim_drift": 0.015718,
+  "max_ta_sim_drift": 0.010218,
+  "ti_top1_ok": true,
+  "ta_top1_ok": true,
+  "elapsed_s": 4.68,
+  "items": [
+    {
+      "id": "text_red",
+      "modality": "text",
+      "cosine_vs_bf16": 0.995986,
+      "norm_rel_err": 0.003226
+    },
+    {
+      "id": "text_blue",
+      "modality": "text",
+      "cosine_vs_bf16": 0.995618,
+      "norm_rel_err": 0.002469
+    },
+    {
+      "id": "text_bass",
+      "modality": "text",
+      "cosine_vs_bf16": 0.994766,
+      "norm_rel_err": 0.008993
+    },
+    {
+      "id": "text_high",
+      "modality": "text",
+      "cosine_vs_bf16": 0.994896,
+      "norm_rel_err": 0.002512
+    },
+    {
+      "id": "text_prompted",
+      "modality": "text",
+      "cosine_vs_bf16": 0.997017,
+      "norm_rel_err": 0.005137
+    },
+    {
+      "id": "text_short_edge",
+      "modality": "text",
+      "cosine_vs_bf16": 0.993106,
+      "norm_rel_err": 0.007438
+    },
+    {
+      "id": "text_multilingual",
+      "modality": "text",
+      "cosine_vs_bf16": 0.993856,
+      "norm_rel_err": 0.000583
+    },
+    {
+      "id": "text_long_500",
+      "modality": "text",
+      "cosine_vs_bf16": 0.995481,
+      "norm_rel_err": 0.002582
+    },
+    {
+      "id": "img_red_256",
+      "modality": "image",
+      "cosine_vs_bf16": 0.992892,
+      "norm_rel_err": 0.00344
+    },
+    {
+      "id": "img_blue_256",
+      "modality": "image",
+      "cosine_vs_bf16": 0.994091,
+      "norm_rel_err": 0.00614
+    },
+    {
+      "id": "img_landscape_640x360",
+      "modality": "image",
+      "cosine_vs_bf16": 0.993858,
+      "norm_rel_err": 0.003873
+    },
+    {
+      "id": "img_highres_1280x736",
+      "modality": "image",
+      "cosine_vs_bf16": 0.993253,
+      "norm_rel_err": 0.0041
+    },
+    {
+      "id": "aud_bass_80hz_2s",
+      "modality": "audio",
+      "cosine_vs_bf16": 0.992721,
+      "norm_rel_err": 0.003263
+    },
+    {
+      "id": "aud_high_7500hz_2s",
+      "modality": "audio",
+      "cosine_vs_bf16": 0.994036,
+      "norm_rel_err": 0.011077
+    },
+    {
+      "id": "aud_short_0p5s",
+      "modality": "audio",
+      "cosine_vs_bf16": 0.989655,
+      "norm_rel_err": 0.015165
+    },
+    {
+      "id": "aud_multiwindow_5p2s",
+      "modality": "audio",
+      "cosine_vs_bf16": 0.991502,
+      "norm_rel_err": 0.005458
+    },
+    {
+      "id": "mix_img_text",
+      "modality": "mixed",
+      "cosine_vs_bf16": 0.994732,
+      "norm_rel_err": 0.002156
+    },
+    {
+      "id": "mix_aud_text",
+      "modality": "mixed",
+      "cosine_vs_bf16": 0.993629,
+      "norm_rel_err": 0.001352
+    }
+  ]
+}
