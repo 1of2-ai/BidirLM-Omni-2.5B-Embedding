@@ -216,7 +216,7 @@ public final class MetalAudioEncoder: @unchecked Sendable {
 
         // Upload chunked mel FP16
         packed.chunksFP16.withUnsafeBytes { raw in
-            memcpy(melChunksBuf!.contents(), raw.baseAddress!, raw.count)
+            _ = memcpy(melChunksBuf!.contents(), raw.baseAddress!, raw.count)
         }
 
         // Build per-token (chunkIdx, posInChunk) tables matching `padded_embed[padded_mask_after_cnn]`
@@ -243,7 +243,7 @@ public final class MetalAudioEncoder: @unchecked Sendable {
             tileDescBuf = device.makeBuffer(length: tiles.count * MemoryLayout<VarlenTileDesc>.stride, options: .storageModeShared)!
         }
         tiles.withUnsafeBytes { raw in
-            memcpy(tileDescBuf!.contents(), raw.baseAddress!, raw.count)
+            _ = memcpy(tileDescBuf!.contents(), raw.baseAddress!, raw.count)
         }
 
         let outBuf = device.makeBuffer(length: max(T * 2048 * 2, 256), options: .storageModeShared)!

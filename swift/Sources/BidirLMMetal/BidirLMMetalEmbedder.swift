@@ -208,32 +208,33 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             tURL = found
         }
 
-        self.store = try MetalWeightStore(url: wURL, device: dev)
+        let wStore = try MetalWeightStore(url: wURL, device: dev)
+        self.store = wStore
         self.pipelines = try MetalPipelineLibrary(device: dev)
         self.arena = MetalScratchArena(device: dev, initialMaxSeq: self.profile.defaultInitialMaxSeq)
-        self.visionEncoder = try MetalVisionEncoder(device: dev, queue: q, store: store, pipelines: pipelines, profile: self.profile)
-        self.audioEncoder = try MetalAudioEncoder(device: dev, queue: q, store: store, pipelines: pipelines, profile: self.profile)
+        self.visionEncoder = try MetalVisionEncoder(device: dev, queue: q, store: wStore, pipelines: pipelines, profile: self.profile)
+        self.audioEncoder = try MetalAudioEncoder(device: dev, queue: q, store: wStore, pipelines: pipelines, profile: self.profile)
         self.tokenizer = try Qwen3Tokenizer(tokenizerJSONURL: tURL)
 
-        let embE = try store.tensor("E.embed")
+        let embE = try wStore.tensor("E.embed")
         self.embedQOff = embE.offset
         self.embedSOff = embE.scalesOffset!
-        self.finalNormOff = try store.tensor("F.norm").offset
-        self.rmsEps = store.manifest.textConfig.rmsNormEps
+        self.finalNormOff = try wStore.tensor("F.norm").offset
+        self.rmsEps = wStore.manifest.textConfig.rmsNormEps
 
         func loadQ(_ name: String) throws -> QuantWeight {
-            let e = try store.tensor(name)
+            let e = try wStore.tensor(name)
             return QuantWeight(qOff: e.offset, sOff: e.scalesOffset!, isUInt4: e.dtype == "uint4_g32")
         }
 
         var lArr = [LayerOffsets]()
-        for i in 0..<store.manifest.textConfig.numHiddenLayers {
+        for i in 0..<wStore.manifest.textConfig.numHiddenLayers {
             lArr.append(LayerOffsets(
                 index: i,
-                inputNorm: try store.tensor("L\(i).input_norm").offset,
-                postAttnNorm: try store.tensor("L\(i).post_attn_norm").offset,
-                qNorm: try store.tensor("L\(i).attn.q_norm").offset,
-                kNorm: try store.tensor("L\(i).attn.k_norm").offset,
+                inputNorm: try wStore.tensor("L\(i).input_norm").offset,
+                postAttnNorm: try wStore.tensor("L\(i).post_attn_norm").offset,
+                qNorm: try wStore.tensor("L\(i).attn.q_norm").offset,
+                kNorm: try wStore.tensor("L\(i).attn.k_norm").offset,
                 attnQkv: try loadQ("L\(i).attn.qkv"),
                 attnO: try loadQ("L\(i).attn.o"),
                 mlpGate: try loadQ("L\(i).mlp.gate"),
@@ -525,9 +526,9 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         memcpy(arena.inputIds.contents(), allIds, S * 4)
         memcpy(arena.imgMap.contents(), allImgMap, S * 4)
         memcpy(arena.audMap.contents(), allAudMap, S * 4)
-        cos16.withUnsafeBytes { memcpy(arena.ropeCos.contents(), $0.baseAddress!, $0.count) }
-        sin16.withUnsafeBytes { memcpy(arena.ropeSin.contents(), $0.baseAddress!, $0.count) }
-        tiles.withUnsafeBytes { memcpy(arena.tileDescs.contents(), $0.baseAddress!, $0.count) }
+        cos16.withUnsafeBytes { _ = memcpy(arena.ropeCos.contents(), $0.baseAddress!, $0.count) }
+        sin16.withUnsafeBytes { _ = memcpy(arena.ropeSin.contents(), $0.baseAddress!, $0.count) }
+        tiles.withUnsafeBytes { _ = memcpy(arena.tileDescs.contents(), $0.baseAddress!, $0.count) }
         memcpy(arena.segStarts.contents(), segStarts, B * 4)
         memcpy(arena.segEnds.contents(), segEnds, B * 4)
 

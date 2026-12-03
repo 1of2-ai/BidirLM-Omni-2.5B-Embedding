@@ -207,7 +207,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         memcpy(rC.contents(), rotCos, rotCos.count * 4)
         memcpy(rS.contents(), rotSin, rotSin.count * 4)
         tiles.withUnsafeBytes { raw in
-            memcpy(tB.contents(), raw.baseAddress!, raw.count)
+            _ = memcpy(tB.contents(), raw.baseAddress!, raw.count)
         }
     }
 
