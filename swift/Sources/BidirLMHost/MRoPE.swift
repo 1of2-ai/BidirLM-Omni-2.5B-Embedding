@@ -1,0 +1,144 @@
+import Foundation
+
+/// Exact 3-plane interleaved Multimodal RoPE (T/H/W) matching `BidirLMOmniModel.get_rope_index`
+/// and `BidirLMOmniTextRotaryEmbedding` (`mrope_section = [24, 20, 20]`, `rotary_dim = 128`, `rope_theta = 5e6`).
+public enum MRoPE {
+    public static let rotaryDim = 128
+    public static let halfRotary = 64
+    public static let ropeTheta: Double = 5_000_000.0
+    public static let mropeSection: (Int, Int, Int) = (24, 20, 20)
+    public static let spatialMergeSize = 2
+
+    /// Compute 3-plane positions `(posT, posH, posW)` bit-exact with `BidirLMOmniModel.get_rope_index`.
+    /// Audio tokens advance 1-D sequentially alongside text tokens; each image token span advances
+    /// spatial coordinates `(t, h, w)` and bumps the next text position by `max(gh, gw)`.
+    public static func computePositions(
+        inputIds: [Int32],
+        imageGridsTHW: [(Int, Int, Int)] = []
+    ) -> (posT: [Int], posH: [Int], posW: [Int]) {
+        let seqLen = inputIds.count
+        var posT = [Int](repeating: 0, count: seqLen)
+        var posH = [Int](repeating: 0, count: seqLen)
+        var posW = [Int](repeating: 0, count: seqLen)
+
+        guard !imageGridsTHW.isEmpty else {
+            for i in 0..<seqLen {
+                posT[i] = i
+                posH[i] = i
+                posW[i] = i
+            }
+            return (posT, posH, posW)
+        }
+
+        let imagePadId = Int32(BidirLMChatTemplate.imagePadTokenId)
+        var st = 0
+        var stIdx = 0
+        var imgIdx = 0
+
+        while imgIdx < imageGridsTHW.count {
+            var ed = st
+            while ed < seqLen && inputIds[ed] != imagePadId {
+                ed += 1
+            }
+            precondition(ed < seqLen, "Expected <|image_pad|> token for image \(imgIdx)")
+
+            let textLen = ed - st
+            for k in 0..<textLen {
+                let p = stIdx + k
+                posT[st + k] = p
+                posH[st + k] = p
+                posW[st + k] = p
+            }
+
+            let (t, h, w) = imageGridsTHW[imgIdx]
+            imgIdx += 1
+            let llmT = t
+            let llmH = h / spatialMergeSize
+            let llmW = w / spatialMergeSize
+            let base = textLen + stIdx
+
+            var idx = ed
+            var maxVal = base
+            for ti in 0..<llmT {
+                for hi in 0..<llmH {
+                    for wi in 0..<llmW {
+                        let pt = base + ti
+                        let ph = base + hi
+                        let pw = base + wi
+                        posT[idx] = pt
+                        posH[idx] = ph
+                        posW[idx] = pw
+                        maxVal = max(maxVal, max(pt, max(ph, pw)))
+                        idx += 1
+                    }
+                }
+            }
+
+            st = ed + llmT * llmH * llmW
+            stIdx = maxVal + 1
+        }
+
+        if st < seqLen {
+            for k in 0..<(seqLen - st) {
+                let p = stIdx + k
+                posT[st + k] = p
+                posH[st + k] = p
+                posW[st + k] = p
+            }
+        }
+
+        return (posT, posH, posW)
+    }
+
+    /// Precompute interleaved M-RoPE `cos` and `sin` as flat Float16 `[seqLen * 128]` arrays.
+    public static func computeCosSinFloat16(
+        posT: [Int],
+        posH: [Int],
+        posW: [Int]
+    ) -> (cos: [Float16], sin: [Float16]) {
+        let seqLen = posT.count
+        precondition(posH.count == seqLen && posW.count == seqLen)
+
+        var invFreq = [Float](repeating: 0, count: halfRotary)
+        for f in 0..<halfRotary {
+            let expVal = Double(2 * f) / Double(rotaryDim)
+            invFreq[f] = Float(1.0 / pow(ropeTheta, expVal))
+        }
+
+        // Exact mirror of `apply_interleaved_mrope(freqs, [24, 20, 20])`:
+        // dim=1 (H) -> slice(1, 60, 3), dim=2 (W) -> slice(2, 60, 3), remaining 24 slots -> dim=0 (T)
+        var planeForSlot = [Int](repeating: 0, count: halfRotary)
+        for f in stride(from: 1, to: mropeSection.1 * 3, by: 3) where f < halfRotary {
+            planeForSlot[f] = 1
+        }
+        for f in stride(from: 2, to: mropeSection.2 * 3, by: 3) where f < halfRotary {
+            planeForSlot[f] = 2
+        }
+
+        var cosOut = [Float16](repeating: 1, count: seqLen * rotaryDim)
+        var sinOut = [Float16](repeating: 0, count: seqLen * rotaryDim)
+
+        for s in 0..<seqLen {
+            let pt = Float(posT[s])
+            let ph = Float(posH[s])
+            let pw = Float(posW[s])
+            let base = s * rotaryDim
+            for f in 0..<halfRotary {
+                let p: Float
+                switch planeForSlot[f] {
+                case 1: p = ph
+                case 2: p = pw
+                default: p = pt
+                }
+                let angle = p * invFreq[f]
+                let c = Float16(cosf(angle))
+                let sn = Float16(sinf(angle))
+                cosOut[base + f] = c
+                cosOut[base + halfRotary + f] = c
+                sinOut[base + f] = sn
+                sinOut[base + halfRotary + f] = sn
+            }
+        }
+        return (cosOut, sinOut)
+    }
+}
