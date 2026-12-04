@@ -18,6 +18,7 @@ public enum BidirLMChatTemplate {
         case promptRequiresTextPart
         case invalidTokenCount(Int)
         case invalidImageGrid(t: Int, h: Int, w: Int, numTokens: Int)
+        case invalidVideoTimestamps(expected: Int, got: Int)
 
         public var errorDescription: String? {
             switch self {
@@ -28,7 +29,9 @@ public enum BidirLMChatTemplate {
             case .invalidTokenCount(let n):
                 return "Multimodal part token count must be > 0 (got \(n))."
             case .invalidImageGrid(let t, let h, let w, let n):
-                return "Image grid (\(t), \(h), \(w)) does not match numTokens=\(n) with spatialMergeSize=\(MRoPE.spatialMergeSize)."
+                return "Image/video grid (\(t), \(h), \(w)) does not match numTokens=\(n) with spatialMergeSize=\(MRoPE.spatialMergeSize)."
+            case .invalidVideoTimestamps(let exp, let got):
+                return "Video frameTimestamps count must equal gridT=\(exp) (got \(got))."
             }
         }
     }
@@ -55,6 +58,7 @@ public enum BidirLMChatTemplate {
     public enum PromptPart: Sendable {
         case text(String)
         case image(numTokens: Int, gridTHW: (Int, Int, Int))
+        case video(numTokens: Int, gridTHW: (Int, Int, Int), frameTimestamps: [Double])
         case audio(numTokens: Int)
     }
 
@@ -158,6 +162,39 @@ public enum BidirLMChatTemplate {
                 appendSpecial(visionEndTokenId)
                 grids.append(gridTHW)
                 spans.append(ImageSpan(start: spanStart, gridTHW: gridTHW))
+            case .video(let numTokens, let gridTHW, let frameTimestamps):
+                guard numTokens > 0 else {
+                    throw TemplateError.invalidTokenCount(numTokens)
+                }
+                let merge = MRoPE.spatialMergeSize
+                let gridT = gridTHW.0
+                let gridH = gridTHW.1
+                let gridW = gridTHW.2
+                guard gridT > 0, gridH > 0, gridW > 0,
+                      gridH % merge == 0, gridW % merge == 0,
+                      gridT * (gridH / merge) * (gridW / merge) == numTokens
+                else {
+                    throw TemplateError.invalidImageGrid(t: gridT, h: gridH, w: gridW, numTokens: numTokens)
+                }
+                guard frameTimestamps.count == gridT else {
+                    throw TemplateError.invalidVideoTimestamps(expected: gridT, got: frameTimestamps.count)
+                }
+                let frameSeqLen = (gridH / merge) * (gridW / merge)
+                for sliceIdx in 0..<gridT {
+                    appendUserText(VideoPreprocess.formatSliceTimestamp(frameTimestamps[sliceIdx]))
+                    appendSpecial(visionStartTokenId)
+                    let spanStart = ids.count
+                    for _ in 0..<frameSeqLen {
+                        ids.append(Int32(videoPadTokenId))
+                        imgMap.append(imgCursor)
+                        audMap.append(-1)
+                        imgCursor += 1
+                    }
+                    appendSpecial(visionEndTokenId)
+                    let sliceGrid = (1, gridH, gridW)
+                    grids.append(sliceGrid)
+                    spans.append(ImageSpan(start: spanStart, gridTHW: sliceGrid))
+                }
             case .audio(let numTokens):
                 guard numTokens > 0 else {
                     throw TemplateError.invalidTokenCount(numTokens)
