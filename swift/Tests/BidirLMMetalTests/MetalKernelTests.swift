@@ -38,7 +38,7 @@ final class MetalKernelTests: XCTestCase {
         XCTAssertTrue(m1.useLowRegFallback)
         XCTAssertEqual(m1.defaultInitialMaxSeq, 512)
         XCTAssertEqual(m1.qmvMaxM, 4)
-        XCTAssertEqual(m1.batchedQmvMaxM, 16)
+        XCTAssertEqual(m1.batchedQmvMaxM, 8)
         XCTAssertEqual(m1.maxAudioConvBatchChunks, 1)
 
         let m5 = MetalDeviceProfile.preset(.m5Max)
@@ -50,7 +50,7 @@ final class MetalKernelTests: XCTestCase {
 
         let m5Tiled = MetalDeviceProfile.preset(.m5Max, naxMode: .tiled)
         XCTAssertFalse(m5Tiled.useNativeQuantMPP)
-        XCTAssertEqual(m5Tiled.batchedQmvMaxM, 16)
+        XCTAssertEqual(m5Tiled.batchedQmvMaxM, 8)
     }
 
     func testAllPipelinesCompileAndMeetOccupancy() throws {

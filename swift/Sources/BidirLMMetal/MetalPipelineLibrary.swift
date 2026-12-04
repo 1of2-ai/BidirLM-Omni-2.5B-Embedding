@@ -174,15 +174,15 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
             } else {
                 warmList.append(contentsOf: [
                     .qmvBatchInt8G32, .qmvBatchSwiGLUInt8G32,
-                    .qmmInt8G32M32, .qmmInt8G32,
-                    .qmmSwiGLUInt8G32M32, .qmmSwiGLUInt8G32,
+                    .qmmInt8G32M16, .qmmInt8G32M32, .qmmInt8G32,
+                    .qmmSwiGLUInt8G32M16, .qmmSwiGLUInt8G32M32, .qmmSwiGLUInt8G32,
                 ])
                 if includeUInt4 {
                     warmList.append(contentsOf: [
                         .qmvUInt4G32, .qmvSwiGLUUInt4G32,
                         .qmvBatchUInt4G32, .qmvBatchSwiGLUUInt4G32,
-                        .qmmUInt4G32M32, .qmmUInt4G32,
-                        .qmmSwiGLUUInt4G32M32, .qmmSwiGLUUInt4G32,
+                        .qmmUInt4G32M16, .qmmUInt4G32M32, .qmmUInt4G32,
+                        .qmmSwiGLUUInt4G32M16, .qmmSwiGLUUInt4G32M32, .qmmSwiGLUUInt4G32,
                     ])
                 }
             }

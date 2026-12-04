@@ -1,56 +1,57 @@
 {
   "pass": true,
-  "worst_16k_cos": 0.998466,
-  "worst_16k_row_cos": 0.961903,
-  "worst_resampled_cos": 0.9999,
+  "tower_quant": "int8_g32",
+  "worst_16k_cos": 0.9993,
+  "worst_16k_row_cos": 0.969725,
+  "worst_resampled_cos": 0.999911,
   "audios": {
     "bass_80hz_2s": {
       "sample_rate": 16000,
       "mel_frames": 200,
       "num_tokens": 25,
-      "gpu_ms": 11.13,
-      "emb_cos": 0.999932,
-      "worst_row_cos": 0.999785
+      "gpu_ms": 9.43,
+      "emb_cos": 0.999793,
+      "worst_row_cos": 0.999196
     },
     "high_7500hz_2s": {
       "sample_rate": 16000,
       "mel_frames": 200,
       "num_tokens": 25,
-      "gpu_ms": 10.74,
-      "emb_cos": 0.999822,
-      "worst_row_cos": 0.997334
+      "gpu_ms": 9.46,
+      "emb_cos": 0.999901,
+      "worst_row_cos": 0.999548
     },
     "long_9p5s": {
       "sample_rate": 16000,
       "mel_frames": 950,
       "num_tokens": 119,
-      "gpu_ms": 14.64,
-      "emb_cos": 0.999201,
-      "worst_row_cos": 0.961903
+      "gpu_ms": 17.71,
+      "emb_cos": 0.9993,
+      "worst_row_cos": 0.969725
     },
     "multiwindow_5p2s": {
       "sample_rate": 16000,
       "mel_frames": 520,
       "num_tokens": 65,
-      "gpu_ms": 12.99,
-      "emb_cos": 0.998466,
-      "worst_row_cos": 0.983447
+      "gpu_ms": 15.75,
+      "emb_cos": 0.999573,
+      "worst_row_cos": 0.9946
     },
     "resampled_44100hz_2s": {
       "sample_rate": 44100,
       "mel_frames": 200,
       "num_tokens": 25,
-      "gpu_ms": 10.75,
-      "emb_cos": 0.9999,
-      "worst_row_cos": 0.999455
+      "gpu_ms": 9.45,
+      "emb_cos": 0.999911,
+      "worst_row_cos": 0.999771
     },
     "short_0p5s": {
       "sample_rate": 16000,
       "mel_frames": 50,
       "num_tokens": 7,
-      "gpu_ms": 9.92,
-      "emb_cos": 0.999905,
-      "worst_row_cos": 0.999667
+      "gpu_ms": 6.82,
+      "emb_cos": 0.999928,
+      "worst_row_cos": 0.999905
     }
   }
 }

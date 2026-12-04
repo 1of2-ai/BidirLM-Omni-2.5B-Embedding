@@ -81,9 +81,9 @@ public struct MetalDeviceProfile: Sendable, Equatable {
         self.useNAXKernels = isNAX
         self.useLowRegFallback = (tier == .legacyStaticReg)
         self.qmvMaxM = isNAX ? 8 : 4
-        // Multi-row batched QMV saturates wide GPUs on short sequences (`5 <= M <= 16`)
-        // without reloading weight matrices per token or starving cores at 32 TGs.
-        self.batchedQmvMaxM = useNative ? 8 : 16
+        // Multi-row batched QMV fills the narrow gap (`5 <= M <= 8` on M1-M4) where single-row QMV
+        // reloads weights 5-8x and BM=16 matrix tiles are <50% utilized; at M >= 9 matrix-ALU BM=16 wins.
+        self.batchedQmvMaxM = 8
         self.preferBM64OnNarrowN = (scale == .base)
         self.useNativeQuantMPP = useNative
 

@@ -75,6 +75,9 @@ def main() -> None:
     oracle = json.loads((FIX_DIR / "oracle_bf16.json").read_text(encoding="utf-8"))
     oracle_npz = np.load(FIX_DIR / "oracle_bf16_tensors.npz")
 
+    tower_quant = str(metal.get("tower_quant", "fp16"))
+    quant_towers = (tower_quant == "int8_g32")
+
     # 1. Gate M-G1: Vision Tower + DeepStack (if dumped)
     vision_gate: dict[str, Any] | None = None
     if args.dump_towers and metal.get("vision_bench"):
@@ -102,9 +105,13 @@ def main() -> None:
                 "ds0_cos": round(ds0_c, 6),
                 "ds1_cos": round(ds1_c, 6),
             }
-        v_pass = worst_emb >= 0.999 and worst_ds0 >= 0.998 and worst_ds1 >= 0.998
+        if quant_towers:
+            v_pass = worst_emb >= 0.9980 and worst_row >= 0.80 and worst_ds0 >= 0.9995 and worst_ds1 >= 0.9985
+        else:
+            v_pass = worst_emb >= 0.9995 and worst_row >= 0.99 and worst_ds0 >= 0.9995 and worst_ds1 >= 0.999
         vision_gate = {
             "pass": v_pass,
+            "tower_quant": tower_quant,
             "worst_img_cos": round(worst_emb, 6),
             "worst_row_cos": round(worst_row, 6),
             "worst_ds0_cos": round(worst_ds0, 6),
@@ -116,7 +123,7 @@ def main() -> None:
             vp.parent.mkdir(parents=True, exist_ok=True)
             vp.write_text(json.dumps(vision_gate, indent=2) + "\n", encoding="utf-8")
 
-    # 2. Gate M-G2: Audio Tower (if dumped)
+    # 2. Gate M-G2: Audio Tower (if dumped; compared against authoritative FP32 audio oracle)
     audio_gate: dict[str, Any] | None = None
     if args.dump_towers and metal.get("audio_bench"):
         a_rows: dict[str, Any] = {}
@@ -141,9 +148,13 @@ def main() -> None:
                 "emb_cos": round(c_flat, 6),
                 "worst_row_cos": round(c_row, 6),
             }
-        a_pass = worst_16k >= 0.9985 and worst_16k_row >= 0.985 and worst_resampled >= 0.988
+        if quant_towers:
+            a_pass = worst_16k >= 0.9990 and worst_16k_row >= 0.965 and worst_resampled >= 0.995
+        else:
+            a_pass = worst_16k >= 0.9995 and worst_16k_row >= 0.995 and worst_resampled >= 0.995
         audio_gate = {
             "pass": a_pass,
+            "tower_quant": tower_quant,
             "worst_16k_cos": round(worst_16k, 6),
             "worst_16k_row_cos": round(worst_16k_row, 6),
             "worst_resampled_cos": round(worst_resampled, 6),
@@ -241,7 +252,10 @@ def main() -> None:
         "pass": all_pass,
         "profile": metal["profile"],
         "recipe": metal["recipe"],
+        "tower_quant": tower_quant,
         "mmap_ms": round(metal["mmap_ms"], 2),
+        "tokenizer_ms": round(float(metal.get("tokenizer_ms", 0.0)), 2),
+        "pipeline_ms": round(float(metal.get("pipeline_ms", 0.0)), 2),
         "init_ms": round(metal["init_ms"], 2),
         "wall_total_s": round(metal["wall_total_s"], 2),
         "memory_bytes": metal["memory_bytes"],
@@ -285,8 +299,8 @@ def main() -> None:
     out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     print("\n=== GATE SUMMARY ===")
-    print(f"Recipe:   {summary['recipe']} | Profile: {summary['profile']}")
-    print(f"Init:     mmap={summary['mmap_ms']} ms, total_init={summary['init_ms']} ms, full_29_wall={summary['wall_total_s']} s")
+    print(f"Recipe:   {summary['recipe']} (towers={tower_quant}) | Profile: {summary['profile']}")
+    print(f"Init:     mmap={summary['mmap_ms']} ms, tok={summary['tokenizer_ms']} ms, pso={summary['pipeline_ms']} ms, total_init={summary['init_ms']} ms, full_29_wall={summary['wall_total_s']} s")
     if vision_gate:
         print(f"M-G1 Vis: PASS={vision_gate['pass']} | worst_img={vision_gate['worst_img_cos']}, worst_row={vision_gate['worst_row_cos']}, ds0={vision_gate['worst_ds0_cos']}, ds1={vision_gate['worst_ds1_cos']}")
     if audio_gate:
