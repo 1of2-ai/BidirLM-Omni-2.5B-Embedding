@@ -393,50 +393,38 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         }
     }
 
-    /// Encode prepared image into a newly submitted (non-blocking) `MTLCommandBuffer` on `queue`.
-    /// Callers may submit follow-up work on the same FIFO queue without stalling the CPU.
-    internal func enqueueEncode(
-        prepared prep: PreparedCPU,
-        useDedicatedStaging: Bool = false
-    ) throws -> (commandBuffer: MTLCommandBuffer, outBuf: MTLBuffer, ds0Buf: MTLBuffer, ds1Buf: MTLBuffer) {
-        let geom = prep.geometry
-        let N = geom.numPatches
-        let numTokens = geom.numTokens
-        let outW = geom.width
-        let outH = geom.height
-
-        try ensurePatchScratch(N)
-        let horizBytes = prep.height * outW * 3
-        if horizBuf == nil || horizBuf!.length < horizBytes {
-            horizBuf = try MetalPipelineLibrary.makeBufferChecked(
-                device: device, length: horizBytes, options: .storageModePrivate, label: "vision.horiz"
-            )
+    /// Result of enqueuing one or more raw visual items as memory-bounded batched ViT passes.
+    internal struct BatchSubmission {
+        internal struct Slice {
+            let outBuf: MTLBuffer
+            let ds0Buf: MTLBuffer
+            let ds1Buf: MTLBuffer
+            let tokenOffset: Int
+            let numTokens: Int
         }
-
-        let rgbB, hXminB, hCntB, hCoeffB, vXminB, vCntB, vCoeffB, biIdxB, biWB, rotCosB, rotSinB, tDescB: MTLBuffer
-        if useDedicatedStaging {
-            rgbB = try makeDedicatedShared(prep.rgb, label: "vision.staging.rgb")
-            hXminB = try makeDedicatedShared(prep.hTab.xmins.map { Int32($0) }, label: "vision.staging.hXmin")
-            hCntB = try makeDedicatedShared(prep.hTab.counts.map { Int32($0) }, label: "vision.staging.hCnt")
-            hCoeffB = try makeDedicatedShared(prep.hTab.coeffs, label: "vision.staging.hCoeff")
-            vXminB = try makeDedicatedShared(prep.vTab.xmins.map { Int32($0) }, label: "vision.staging.vXmin")
-            vCntB = try makeDedicatedShared(prep.vTab.counts.map { Int32($0) }, label: "vision.staging.vCnt")
-            vCoeffB = try makeDedicatedShared(prep.vTab.coeffs, label: "vision.staging.vCoeff")
-            biIdxB = try makeDedicatedShared(prep.biIdx, label: "vision.staging.biIdx")
-            biWB = try makeDedicatedShared(prep.biW, label: "vision.staging.biW")
-            rotCosB = try makeDedicatedShared(prep.rotCos, label: "vision.staging.rotCos")
-            rotSinB = try makeDedicatedShared(prep.rotSin, label: "vision.staging.rotSin")
-            tDescB = try makeDedicatedShared(prep.tiles, label: "vision.staging.tileDescs")
-        } else {
-            let s = try ensureCachedStaging(prep: prep)
-            (rgbB, hXminB, hCntB, hCoeffB, vXminB, vCntB, vCoeffB, biIdxB, biWB, rotCosB, rotSinB, tDescB) = s
+        internal struct ChunkCommand {
+            let commandBuffer: MTLCommandBuffer
+            /// `(itemIndexInInputArray, patchCount)` pairs covered by this command buffer.
+            let itemPatches: [(itemIndex: Int, patches: Int)]
         }
+        let slices: [Slice]
+        let commands: [ChunkCommand]
+    }
 
-        let outBuf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: numTokens * 2048 * 2, options: .storageModeShared, label: "vision.out")
-        let ds0Buf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: numTokens * 2048 * 2, options: .storageModeShared, label: "vision.ds0")
-        let ds1Buf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: numTokens * 2048 * 2, options: .storageModeShared, label: "vision.ds1")
-        let dsOuts = [ds0Buf, ds1Buf]
-
+    private func encodeViTAndMergers(
+        enc: MTLComputeCommandEncoder,
+        totalPatches N: Int,
+        totalTokens numTokens: Int,
+        biIdxB: MTLBuffer,
+        biWB: MTLBuffer,
+        rotCosB: MTLBuffer,
+        rotSinB: MTLBuffer,
+        tDescB: MTLBuffer,
+        numTiles: Int,
+        outBuf: MTLBuffer,
+        ds0Buf: MTLBuffer,
+        ds1Buf: MTLBuffer
+    ) throws {
         let W = store.buffer
         let patches = patchesBuf!
         let x32 = xFP32!
@@ -446,52 +434,12 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         let vH = vHead!
         let attn16 = attnOutFP16!
         let mlp16 = mlpFP16!
+        let dsOuts = [ds0Buf, ds1Buf]
 
-        let psoBicubicH = try pso.pso(.bicubicHorizPillow)
-        let psoBicubicV = try pso.pso(.bicubicVertPackPillow)
         let psoVitPos = try pso.pso(.vitAddBilinearPosEmbed)
         let psoLN = try pso.pso(.layerNormFP32ToFP16)
         let psoQkvSplit = try pso.pso(.towerQKVSplit)
         let psoAttn = try pso.pso(.flashAttn2TowerWindowed)
-
-        guard let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder()
-        else {
-            throw MetalEngineError.commandBufferFailed(stage: "MetalVisionEncoder.encode")
-        }
-
-        // 1. GPU bit-exact Pillow 22-bit BICUBIC resize + merge-block-major patch packing
-        var hp = BicubicPassParams(
-            inSize: UInt32(prep.width), outSize: UInt32(outW), otherDim: UInt32(prep.height),
-            ksize: UInt32(prep.hTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH)
-        )
-        enc.setComputePipelineState(psoBicubicH)
-        enc.setBuffer(rgbB, offset: 0, index: 0)
-        enc.setBuffer(hXminB, offset: 0, index: 1)
-        enc.setBuffer(hCntB, offset: 0, index: 2)
-        enc.setBuffer(hCoeffB, offset: 0, index: 3)
-        enc.setBuffer(horizBuf!, offset: 0, index: 4)
-        enc.setBytes(&hp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
-        enc.dispatchThreads(
-            MTLSize(width: outW, height: prep.height, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
-        )
-
-        var vp = BicubicPassParams(
-            inSize: UInt32(prep.height), outSize: UInt32(outH), otherDim: UInt32(outW),
-            ksize: UInt32(prep.vTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH)
-        )
-        enc.setComputePipelineState(psoBicubicV)
-        enc.setBuffer(horizBuf!, offset: 0, index: 0)
-        enc.setBuffer(vXminB, offset: 0, index: 1)
-        enc.setBuffer(vCntB, offset: 0, index: 2)
-        enc.setBuffer(vCoeffB, offset: 0, index: 3)
-        enc.setBuffer(patches, offset: 0, index: 4)
-        enc.setBytes(&vp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
-        enc.dispatchThreads(
-            MTLSize(width: outW, height: outH, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
-        )
 
         // 2. Patch Embed [N, 1536] x [1024, 1536]^T + bias -> x32 [N, 1024] FP32
         try dispatchLinear(
@@ -514,7 +462,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
 
         var lnP1024 = LayerNormParams(N: UInt32(N), dim: 1024, eps: 1e-6)
         var lnP4096 = LayerNormParams(N: UInt32(numTokens), dim: 4096, eps: 1e-6)
-        var attnP = TowerAttnParams(N: UInt32(N), numTiles: UInt32(prep.tiles.count), applyRope: 1)
+        var attnP = TowerAttnParams(N: UInt32(N), numTiles: UInt32(numTiles), applyRope: 1)
 
         // 4. 24 Vision Transformer blocks + DeepStack taps after blocks 8 & 16
         for (layerNum, L) in layers.enumerated() {
@@ -548,7 +496,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             enc.setBuffer(tDescB, offset: 0, index: 3)
             enc.setBuffer(attn16, offset: 0, index: 4)
             enc.setBytes(&attnP, length: MemoryLayout<TowerAttnParams>.size, index: 5)
-            enc.dispatchThreadgroups(MTLSize(width: prep.tiles.count, height: 16, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchThreadgroups(MTLSize(width: numTiles, height: 16, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
             try dispatchLinear(
                 enc: enc, A: attn16, weight: L.projW, biasOff: L.projB,
@@ -612,10 +560,275 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             enc: enc, A: mlp16, weight: merger.fc2W, biasOff: merger.fc2B,
             resid: x32, outFP32: x32, outFP16: outBuf, M: numTokens, N: 2048, K: 4096, mode: 4
         )
+    }
+
+    /// Encode prepared image into a newly submitted (non-blocking) `MTLCommandBuffer` on `queue`.
+    /// Callers may submit follow-up work on the same FIFO queue without stalling the CPU.
+    internal func enqueueEncode(
+        prepared prep: PreparedCPU,
+        useDedicatedStaging: Bool = false
+    ) throws -> (commandBuffer: MTLCommandBuffer, outBuf: MTLBuffer, ds0Buf: MTLBuffer, ds1Buf: MTLBuffer) {
+        let geom = prep.geometry
+        let N = geom.numPatches
+        let numTokens = geom.numTokens
+        let outW = geom.width
+        let outH = geom.height
+
+        try ensurePatchScratch(N)
+        let horizBytes = prep.height * outW * 3
+        if horizBuf == nil || horizBuf!.length < horizBytes {
+            horizBuf = try MetalPipelineLibrary.makeBufferChecked(
+                device: device, length: horizBytes, options: .storageModePrivate, label: "vision.horiz"
+            )
+        }
+
+        let rgbB, hXminB, hCntB, hCoeffB, vXminB, vCntB, vCoeffB, biIdxB, biWB, rotCosB, rotSinB, tDescB: MTLBuffer
+        if useDedicatedStaging {
+            rgbB = try makeDedicatedShared(prep.rgb, label: "vision.staging.rgb")
+            hXminB = try makeDedicatedShared(prep.hTab.xmins.map { Int32($0) }, label: "vision.staging.hXmin")
+            hCntB = try makeDedicatedShared(prep.hTab.counts.map { Int32($0) }, label: "vision.staging.hCnt")
+            hCoeffB = try makeDedicatedShared(prep.hTab.coeffs, label: "vision.staging.hCoeff")
+            vXminB = try makeDedicatedShared(prep.vTab.xmins.map { Int32($0) }, label: "vision.staging.vXmin")
+            vCntB = try makeDedicatedShared(prep.vTab.counts.map { Int32($0) }, label: "vision.staging.vCnt")
+            vCoeffB = try makeDedicatedShared(prep.vTab.coeffs, label: "vision.staging.vCoeff")
+            biIdxB = try makeDedicatedShared(prep.biIdx, label: "vision.staging.biIdx")
+            biWB = try makeDedicatedShared(prep.biW, label: "vision.staging.biW")
+            rotCosB = try makeDedicatedShared(prep.rotCos, label: "vision.staging.rotCos")
+            rotSinB = try makeDedicatedShared(prep.rotSin, label: "vision.staging.rotSin")
+            tDescB = try makeDedicatedShared(prep.tiles, label: "vision.staging.tileDescs")
+        } else {
+            let s = try ensureCachedStaging(prep: prep)
+            (rgbB, hXminB, hCntB, hCoeffB, vXminB, vCntB, vCoeffB, biIdxB, biWB, rotCosB, rotSinB, tDescB) = s
+        }
+
+        let outBuf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: numTokens * 2048 * 2, options: .storageModeShared, label: "vision.out")
+        let ds0Buf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: numTokens * 2048 * 2, options: .storageModeShared, label: "vision.ds0")
+        let ds1Buf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: numTokens * 2048 * 2, options: .storageModeShared, label: "vision.ds1")
+
+        let psoBicubicH = try pso.pso(.bicubicHorizPillow)
+        let psoBicubicV = try pso.pso(.bicubicVertPackPillow)
+
+        guard let cmd = queue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder()
+        else {
+            throw MetalEngineError.commandBufferFailed(stage: "MetalVisionEncoder.encode")
+        }
+
+        // 1. GPU bit-exact Pillow 22-bit BICUBIC resize + merge-block-major patch packing
+        var hp = BicubicPassParams(
+            inSize: UInt32(prep.width), outSize: UInt32(outW), otherDim: UInt32(prep.height),
+            ksize: UInt32(prep.hTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH)
+        )
+        enc.setComputePipelineState(psoBicubicH)
+        enc.setBuffer(rgbB, offset: 0, index: 0)
+        enc.setBuffer(hXminB, offset: 0, index: 1)
+        enc.setBuffer(hCntB, offset: 0, index: 2)
+        enc.setBuffer(hCoeffB, offset: 0, index: 3)
+        enc.setBuffer(horizBuf!, offset: 0, index: 4)
+        enc.setBytes(&hp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
+        enc.dispatchThreads(
+            MTLSize(width: outW, height: prep.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+        )
+
+        var vp = BicubicPassParams(
+            inSize: UInt32(prep.height), outSize: UInt32(outH), otherDim: UInt32(outW),
+            ksize: UInt32(prep.vTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH),
+            patchOffset: 0, temporalSlot: 2
+        )
+        enc.setComputePipelineState(psoBicubicV)
+        enc.setBuffer(horizBuf!, offset: 0, index: 0)
+        enc.setBuffer(vXminB, offset: 0, index: 1)
+        enc.setBuffer(vCntB, offset: 0, index: 2)
+        enc.setBuffer(vCoeffB, offset: 0, index: 3)
+        enc.setBuffer(patchesBuf!, offset: 0, index: 4)
+        enc.setBytes(&vp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
+        enc.dispatchThreads(
+            MTLSize(width: outW, height: outH, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+        )
+
+        try encodeViTAndMergers(
+            enc: enc, totalPatches: N, totalTokens: numTokens,
+            biIdxB: biIdxB, biWB: biWB, rotCosB: rotCosB, rotSinB: rotSinB,
+            tDescB: tDescB, numTiles: prep.tiles.count,
+            outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf
+        )
 
         enc.endEncoding()
         cmd.commit()
         return (cmd, outBuf, ds0Buf, ds1Buf)
+    }
+
+    /// Encode multiple prepared images in memory-bounded batched ViT passes, reading all 24 ViT weight
+    /// layers ONCE per chunk and isolating each image's attention via `VarlenTileDesc` segments.
+    internal func enqueueEncodeBatch(prepared items: [PreparedCPU]) throws -> BatchSubmission {
+        guard !items.isEmpty else { return BatchSubmission(slices: [], commands: []) }
+        if items.count == 1 {
+            let item = items[0]
+            let (cmd, outBuf, ds0Buf, ds1Buf) = try enqueueEncode(prepared: item, useDedicatedStaging: false)
+            return BatchSubmission(
+                slices: [BatchSubmission.Slice(outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf, tokenOffset: 0, numTokens: item.geometry.numTokens)],
+                commands: [BatchSubmission.ChunkCommand(commandBuffer: cmd, itemPatches: [(0, item.geometry.numPatches)])]
+            )
+        }
+
+        // Cap per-chunk patches so batched ViT scratch stays bounded on 8-16 GB Macs while packing batches cleanly.
+        let maxBatchPatches = profile.workingSetGiB <= 16.0 ? 4096 : 8192
+        var slices = [BatchSubmission.Slice]()
+        slices.reserveCapacity(items.count)
+        var commands = [BatchSubmission.ChunkCommand]()
+
+        let psoBicubicH = try pso.pso(.bicubicHorizPillow)
+        let psoBicubicV = try pso.pso(.bicubicVertPackPillow)
+
+        var idx = 0
+        while idx < items.count {
+            var chunkIndices = [Int]()
+            var chunkPatches = 0
+            var chunkTokens = 0
+            var maxHorizBytes = 1
+            while idx < items.count {
+                let p = items[idx].geometry.numPatches
+                if !chunkIndices.isEmpty && (chunkPatches + p) > maxBatchPatches {
+                    break
+                }
+                chunkIndices.append(idx)
+                chunkPatches += p
+                chunkTokens += items[idx].geometry.numTokens
+                maxHorizBytes = max(maxHorizBytes, items[idx].height * items[idx].geometry.width * 3)
+                idx += 1
+            }
+
+            if chunkIndices.count == 1 {
+                let itemIdx = chunkIndices[0]
+                let item = items[itemIdx]
+                let (cmd, outBuf, ds0Buf, ds1Buf) = try enqueueEncode(prepared: item, useDedicatedStaging: true)
+                slices.append(BatchSubmission.Slice(outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf, tokenOffset: 0, numTokens: item.geometry.numTokens))
+                commands.append(BatchSubmission.ChunkCommand(commandBuffer: cmd, itemPatches: [(itemIdx, item.geometry.numPatches)]))
+                continue
+            }
+
+            try ensurePatchScratch(chunkPatches)
+            if horizBuf == nil || horizBuf!.length < maxHorizBytes {
+                horizBuf = try MetalPipelineLibrary.makeBufferChecked(
+                    device: device, length: maxHorizBytes, options: .storageModePrivate, label: "vision.horiz"
+                )
+            }
+
+            // Concatenate per-patch positional & rotary tables and shift attention segments
+            var biIdxAll = [Int32](); biIdxAll.reserveCapacity(chunkPatches * 4)
+            var biWAll = [Float](); biWAll.reserveCapacity(chunkPatches * 4)
+            var rotCosAll = [Float](); rotCosAll.reserveCapacity(chunkPatches * 64)
+            var rotSinAll = [Float](); rotSinAll.reserveCapacity(chunkPatches * 64)
+            var tilesAll = [VarlenTileDesc]()
+            var itemPatches = [(itemIndex: Int, patches: Int)]()
+            itemPatches.reserveCapacity(chunkIndices.count)
+
+            var runningPatchOff = 0
+            for itemIdx in chunkIndices {
+                let item = items[itemIdx]
+                biIdxAll.append(contentsOf: item.biIdx)
+                biWAll.append(contentsOf: item.biW)
+                rotCosAll.append(contentsOf: item.rotCos)
+                rotSinAll.append(contentsOf: item.rotSin)
+                let off32 = UInt32(runningPatchOff)
+                for t in item.tiles {
+                    tilesAll.append(VarlenTileDesc(
+                        segStart: t.segStart + off32,
+                        segEnd: t.segEnd + off32,
+                        q0: t.q0 + off32
+                    ))
+                }
+                itemPatches.append((itemIdx, item.geometry.numPatches))
+                runningPatchOff += item.geometry.numPatches
+            }
+
+            let biIdxB = try makeDedicatedShared(biIdxAll, label: "vision.batch.biIdx")
+            let biWB = try makeDedicatedShared(biWAll, label: "vision.batch.biW")
+            let rotCosB = try makeDedicatedShared(rotCosAll, label: "vision.batch.rotCos")
+            let rotSinB = try makeDedicatedShared(rotSinAll, label: "vision.batch.rotSin")
+            let tDescB = try makeDedicatedShared(tilesAll, label: "vision.batch.tileDescs")
+
+            let outBuf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: chunkTokens * 2048 * 2, options: .storageModeShared, label: "vision.batch.out")
+            let ds0Buf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: chunkTokens * 2048 * 2, options: .storageModeShared, label: "vision.batch.ds0")
+            let ds1Buf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: chunkTokens * 2048 * 2, options: .storageModeShared, label: "vision.batch.ds1")
+
+            guard let cmd = queue.makeCommandBuffer(),
+                  let enc = cmd.makeComputeCommandEncoder()
+            else {
+                throw MetalEngineError.commandBufferFailed(stage: "MetalVisionEncoder.encodeBatch")
+            }
+
+            // 1. Bicubic resize + pack each image directly into patchesBuf[patchOffset...]
+            var patchOff = 0
+            var tokOff = 0
+            for itemIdx in chunkIndices {
+                let prep = items[itemIdx]
+                let geom = prep.geometry
+                let rgbB = try makeDedicatedShared(prep.rgb, label: "vision.batch.rgb")
+                let hXminB = try makeDedicatedShared(prep.hTab.xmins.map { Int32($0) }, label: "vision.batch.hXmin")
+                let hCntB = try makeDedicatedShared(prep.hTab.counts.map { Int32($0) }, label: "vision.batch.hCnt")
+                let hCoeffB = try makeDedicatedShared(prep.hTab.coeffs, label: "vision.batch.hCoeff")
+                let vXminB = try makeDedicatedShared(prep.vTab.xmins.map { Int32($0) }, label: "vision.batch.vXmin")
+                let vCntB = try makeDedicatedShared(prep.vTab.counts.map { Int32($0) }, label: "vision.batch.vCnt")
+                let vCoeffB = try makeDedicatedShared(prep.vTab.coeffs, label: "vision.batch.vCoeff")
+
+                var hp = BicubicPassParams(
+                    inSize: UInt32(prep.width), outSize: UInt32(geom.width), otherDim: UInt32(prep.height),
+                    ksize: UInt32(prep.hTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH)
+                )
+                enc.setComputePipelineState(psoBicubicH)
+                enc.setBuffer(rgbB, offset: 0, index: 0)
+                enc.setBuffer(hXminB, offset: 0, index: 1)
+                enc.setBuffer(hCntB, offset: 0, index: 2)
+                enc.setBuffer(hCoeffB, offset: 0, index: 3)
+                enc.setBuffer(horizBuf!, offset: 0, index: 4)
+                enc.setBytes(&hp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
+                enc.dispatchThreads(
+                    MTLSize(width: geom.width, height: prep.height, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+                )
+
+                var vp = BicubicPassParams(
+                    inSize: UInt32(prep.height), outSize: UInt32(geom.height), otherDim: UInt32(geom.width),
+                    ksize: UInt32(prep.vTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH),
+                    patchOffset: UInt32(patchOff), temporalSlot: 2
+                )
+                enc.setComputePipelineState(psoBicubicV)
+                enc.setBuffer(horizBuf!, offset: 0, index: 0)
+                enc.setBuffer(vXminB, offset: 0, index: 1)
+                enc.setBuffer(vCntB, offset: 0, index: 2)
+                enc.setBuffer(vCoeffB, offset: 0, index: 3)
+                enc.setBuffer(patchesBuf!, offset: 0, index: 4)
+                enc.setBytes(&vp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
+                enc.dispatchThreads(
+                    MTLSize(width: geom.width, height: geom.height, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+                )
+
+                slices.append(BatchSubmission.Slice(
+                    outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf,
+                    tokenOffset: tokOff, numTokens: geom.numTokens
+                ))
+                patchOff += geom.numPatches
+                tokOff += geom.numTokens
+            }
+
+            // 2-5. Single batched ViT + DeepStack + Merger pass over all `chunkPatches` patches
+            try encodeViTAndMergers(
+                enc: enc, totalPatches: chunkPatches, totalTokens: chunkTokens,
+                biIdxB: biIdxB, biWB: biWB, rotCosB: rotCosB, rotSinB: rotSinB,
+                tDescB: tDescB, numTiles: tilesAll.count,
+                outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf
+            )
+
+            enc.endEncoding()
+            cmd.commit()
+            commands.append(BatchSubmission.ChunkCommand(commandBuffer: cmd, itemPatches: itemPatches))
+        }
+
+        return BatchSubmission(slices: slices, commands: commands)
     }
 
     /// Encode raw interleaved RGB `[height * width * 3]` into GPU-resident `[numTokens, 2048]` FP16

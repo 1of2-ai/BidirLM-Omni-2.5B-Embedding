@@ -250,6 +250,8 @@ struct BicubicPassParams {
     uint ksize;
     uint patchW;
     uint patchH;
+    uint patchOffset;   // Starting patch index inside `patches` (for batched images & video temporal slices)
+    uint temporalSlot;  // 0 = frame t=0 only, 1 = frame t=1 only, 2 = duplicate into both t=0 and t=1
 };
 
 inline uint8_t pillow_clip8(int32_t v) {
@@ -331,14 +333,18 @@ kernel void bicubic_vert_pack_pillow(
     const uint px = x & 15u;
     const uint gridW = p.patchW >> 1;
     const uint patchIdx = ((gh * gridW + gw) * 4u) + (mh * 2u + mw);
-    const uint pBase = patchIdx * 1536u;
+    const uint pBase = (p.patchOffset + patchIdx) * 1536u;
     const uint pixOff = py * 16u + px;
 
     half hr = half(r), hg = half(g), hb = half(b);
-    patches[pBase + 0u    + pixOff] = hr;
-    patches[pBase + 256u  + pixOff] = hr;
-    patches[pBase + 512u  + pixOff] = hg;
-    patches[pBase + 768u  + pixOff] = hg;
-    patches[pBase + 1024u + pixOff] = hb;
-    patches[pBase + 1280u + pixOff] = hb;
+    if (p.temporalSlot != 1u) {
+        patches[pBase + 0u    + pixOff] = hr;
+        patches[pBase + 512u  + pixOff] = hg;
+        patches[pBase + 1024u + pixOff] = hb;
+    }
+    if (p.temporalSlot != 0u) {
+        patches[pBase + 256u  + pixOff] = hr;
+        patches[pBase + 768u  + pixOff] = hg;
+        patches[pBase + 1280u + pixOff] = hb;
+    }
 }

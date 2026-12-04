@@ -423,15 +423,27 @@ public struct LayerNormParams {
     }
 }
 
-public struct BicubicPassParams {
+public struct BicubicPassParams: Sendable {
     public var inSize: UInt32
     public var outSize: UInt32
     public var otherDim: UInt32
     public var ksize: UInt32
     public var patchW: UInt32
     public var patchH: UInt32
-    public init(inSize: UInt32, outSize: UInt32, otherDim: UInt32, ksize: UInt32, patchW: UInt32, patchH: UInt32) {
+    public var patchOffset: UInt32
+    public var temporalSlot: UInt32
+    public init(
+        inSize: UInt32,
+        outSize: UInt32,
+        otherDim: UInt32,
+        ksize: UInt32,
+        patchW: UInt32,
+        patchH: UInt32,
+        patchOffset: UInt32 = 0,
+        temporalSlot: UInt32 = 2
+    ) {
         self.inSize = inSize; self.outSize = outSize; self.otherDim = otherDim
         self.ksize = ksize; self.patchW = patchW; self.patchH = patchH
+        self.patchOffset = patchOffset; self.temporalSlot = temporalSlot
     }
 }

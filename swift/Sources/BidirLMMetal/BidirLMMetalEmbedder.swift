@@ -610,37 +610,55 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        var allEncodedImages = [(buf: MTLBuffer, ds0: MTLBuffer, ds1: MTLBuffer, numTokens: Int)]()
-        var allEncodedAudios = [(buf: MTLBuffer, numTokens: Int)]()
-        var pendingVisionCmds = [(batchIdx: Int, cmd: MTLCommandBuffer)]()
-        var pendingAudioCmds = [(batchIdx: Int, cmd: MTLCommandBuffer)]()
+        var rawImages = [MetalVisionEncoder.PreparedCPU]()
+        var rawImageBatchIndices = [Int]()
+        rawImages.reserveCapacity(rawImageCount)
+        rawImageBatchIndices.reserveCapacity(rawImageCount)
+        for item in resolvedImages {
+            if case .raw(let bIdx, let prep) = item {
+                rawImages.append(prep)
+                rawImageBatchIndices.append(bIdx)
+            }
+        }
+        let visionBatch = try visionEncoder.enqueueEncodeBatch(prepared: rawImages)
 
-        // Use dedicated host-shared staging buffers when >1 raw image/audio runs asynchronously in one batch
-        let dedicatedVisStaging = rawImageCount > 1
+        var rawAudios = [MetalAudioEncoder.PreparedCPU]()
+        var rawAudioBatchIndices = [Int]()
+        rawAudios.reserveCapacity(rawAudioCount)
+        rawAudioBatchIndices.reserveCapacity(rawAudioCount)
+        for item in resolvedAudios {
+            if case .raw(let bIdx, let prep) = item {
+                rawAudios.append(prep)
+                rawAudioBatchIndices.append(bIdx)
+            }
+        }
+        let audioBatch = try audioEncoder.enqueueEncodeBatch(prepared: rawAudios)
+
+        var allEncodedImages = [(buf: MTLBuffer, ds0: MTLBuffer, ds1: MTLBuffer, tokenOffset: Int, numTokens: Int)]()
+        allEncodedImages.reserveCapacity(resolvedImages.count)
+        var rawVisCursor = 0
         for item in resolvedImages {
             switch item {
             case .preEncoded(let enc):
-                allEncodedImages.append((enc.buffer, enc.deepstack0, enc.deepstack1, enc.numTokens))
-            case .raw(let bIdx, let prep):
-                let (cmd, outBuf, ds0Buf, ds1Buf) = try visionEncoder.enqueueEncode(
-                    prepared: prep, useDedicatedStaging: dedicatedVisStaging
-                )
-                pendingVisionCmds.append((bIdx, cmd))
-                allEncodedImages.append((outBuf, ds0Buf, ds1Buf, prep.geometry.numTokens))
+                allEncodedImages.append((enc.buffer, enc.deepstack0, enc.deepstack1, 0, enc.numTokens))
+            case .raw:
+                let sl = visionBatch.slices[rawVisCursor]
+                rawVisCursor += 1
+                allEncodedImages.append((sl.outBuf, sl.ds0Buf, sl.ds1Buf, sl.tokenOffset, sl.numTokens))
             }
         }
 
-        let dedicatedAudStaging = rawAudioCount > 1
+        var allEncodedAudios = [(buf: MTLBuffer, tokenOffset: Int, numTokens: Int)]()
+        allEncodedAudios.reserveCapacity(resolvedAudios.count)
+        var rawAudCursor = 0
         for item in resolvedAudios {
             switch item {
             case .preEncoded(let enc):
-                allEncodedAudios.append((enc.buffer, enc.numTokens))
-            case .raw(let bIdx, let prep):
-                let (cmd, outBuf) = try audioEncoder.enqueueEncode(
-                    prepared: prep, useDedicatedStaging: dedicatedAudStaging
-                )
-                pendingAudioCmds.append((bIdx, cmd))
-                allEncodedAudios.append((outBuf, prep.totalTokens))
+                allEncodedAudios.append((enc.buffer, 0, enc.numTokens))
+            case .raw:
+                let sl = audioBatch.slices[rawAudCursor]
+                rawAudCursor += 1
+                allEncodedAudios.append((sl.outBuf, sl.tokenOffset, sl.numTokens))
             }
         }
 
@@ -660,7 +678,7 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             throw EmbedderError.commandBufferFailed
         }
 
-        // Resolve multimodal GPU buffers (zero-copy when <= 1 image / <= 1 audio, GPU blit concat when > 1)
+        // Resolve multimodal GPU buffers (zero-copy when already contiguous in 1 buffer, GPU blit concat otherwise)
         let hasImages = !allEncodedImages.isEmpty
         let imgBuf: MTLBuffer
         let ds0Buf: MTLBuffer
@@ -669,55 +687,81 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             imgBuf = arena.dummyHalf
             ds0Buf = arena.dummyHalf
             ds1Buf = arena.dummyHalf
-        } else if allEncodedImages.count == 1 {
-            imgBuf = allEncodedImages[0].buf
-            ds0Buf = allEncodedImages[0].ds0
-            ds1Buf = allEncodedImages[0].ds1
         } else {
-            let totalBytes = Int(globalImgTokOffset) * 2048 * 2
-            if arena.multiImgConcat.length < totalBytes {
-                arena.multiImgConcat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiImgConcat")
-                arena.multiDS0Concat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiDS0Concat")
-                arena.multiDS1Concat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiDS1Concat")
+            let first = allEncodedImages[0]
+            var isContiguousSingleBuf = (first.tokenOffset == 0)
+            var expectedOff = first.numTokens
+            for i in 1..<allEncodedImages.count where isContiguousSingleBuf {
+                let im = allEncodedImages[i]
+                if im.buf !== first.buf || im.ds0 !== first.ds0 || im.ds1 !== first.ds1 || im.tokenOffset != expectedOff {
+                    isContiguousSingleBuf = false
+                }
+                expectedOff += im.numTokens
             }
-            guard let blit = cmd.makeBlitCommandEncoder() else {
-                throw EmbedderError.commandBufferFailed
+            if isContiguousSingleBuf {
+                imgBuf = first.buf
+                ds0Buf = first.ds0
+                ds1Buf = first.ds1
+            } else {
+                let totalBytes = Int(globalImgTokOffset) * 2048 * 2
+                if arena.multiImgConcat.length < totalBytes {
+                    arena.multiImgConcat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiImgConcat")
+                    arena.multiDS0Concat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiDS0Concat")
+                    arena.multiDS1Concat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiDS1Concat")
+                }
+                guard let blit = cmd.makeBlitCommandEncoder() else {
+                    throw EmbedderError.commandBufferFailed
+                }
+                var dstOff = 0
+                for im in allEncodedImages {
+                    let srcOff = im.tokenOffset * 2048 * 2
+                    let bytes = im.numTokens * 2048 * 2
+                    blit.copy(from: im.buf, sourceOffset: srcOff, to: arena.multiImgConcat, destinationOffset: dstOff, size: bytes)
+                    blit.copy(from: im.ds0, sourceOffset: srcOff, to: arena.multiDS0Concat, destinationOffset: dstOff, size: bytes)
+                    blit.copy(from: im.ds1, sourceOffset: srcOff, to: arena.multiDS1Concat, destinationOffset: dstOff, size: bytes)
+                    dstOff += bytes
+                }
+                blit.endEncoding()
+                imgBuf = arena.multiImgConcat
+                ds0Buf = arena.multiDS0Concat
+                ds1Buf = arena.multiDS1Concat
             }
-            var dstOff = 0
-            for im in allEncodedImages {
-                let bytes = im.numTokens * 2048 * 2
-                blit.copy(from: im.buf, sourceOffset: 0, to: arena.multiImgConcat, destinationOffset: dstOff, size: bytes)
-                blit.copy(from: im.ds0, sourceOffset: 0, to: arena.multiDS0Concat, destinationOffset: dstOff, size: bytes)
-                blit.copy(from: im.ds1, sourceOffset: 0, to: arena.multiDS1Concat, destinationOffset: dstOff, size: bytes)
-                dstOff += bytes
-            }
-            blit.endEncoding()
-            imgBuf = arena.multiImgConcat
-            ds0Buf = arena.multiDS0Concat
-            ds1Buf = arena.multiDS1Concat
         }
 
         let audBuf: MTLBuffer
         if allEncodedAudios.isEmpty {
             audBuf = arena.dummyHalf
-        } else if allEncodedAudios.count == 1 {
-            audBuf = allEncodedAudios[0].buf
         } else {
-            let totalBytes = Int(globalAudTokOffset) * 2048 * 2
-            if arena.multiAudConcat.length < totalBytes {
-                arena.multiAudConcat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiAudConcat")
+            let first = allEncodedAudios[0]
+            var isContiguousSingleBuf = (first.tokenOffset == 0)
+            var expectedOff = first.numTokens
+            for i in 1..<allEncodedAudios.count where isContiguousSingleBuf {
+                let au = allEncodedAudios[i]
+                if au.buf !== first.buf || au.tokenOffset != expectedOff {
+                    isContiguousSingleBuf = false
+                }
+                expectedOff += au.numTokens
             }
-            guard let blit = cmd.makeBlitCommandEncoder() else {
-                throw EmbedderError.commandBufferFailed
+            if isContiguousSingleBuf {
+                audBuf = first.buf
+            } else {
+                let totalBytes = Int(globalAudTokOffset) * 2048 * 2
+                if arena.multiAudConcat.length < totalBytes {
+                    arena.multiAudConcat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiAudConcat")
+                }
+                guard let blit = cmd.makeBlitCommandEncoder() else {
+                    throw EmbedderError.commandBufferFailed
+                }
+                var dstOff = 0
+                for au in allEncodedAudios {
+                    let srcOff = au.tokenOffset * 2048 * 2
+                    let bytes = au.numTokens * 2048 * 2
+                    blit.copy(from: au.buf, sourceOffset: srcOff, to: arena.multiAudConcat, destinationOffset: dstOff, size: bytes)
+                    dstOff += bytes
+                }
+                blit.endEncoding()
+                audBuf = arena.multiAudConcat
             }
-            var dstOff = 0
-            for au in allEncodedAudios {
-                let bytes = au.numTokens * 2048 * 2
-                blit.copy(from: au.buf, sourceOffset: 0, to: arena.multiAudConcat, destinationOffset: dstOff, size: bytes)
-                dstOff += bytes
-            }
-            blit.endEncoding()
-            audBuf = arena.multiAudConcat
         }
 
         let psoEmbed = try pipelines.pso(.embedInt8MultimodalScatter)
@@ -855,12 +899,22 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         let totalBackboneMs = try MetalPipelineLibrary.commitAndWait(cmd, stage: "BidirLMMetalEmbedder.backbone")
 
         var perItemVisionMs = [Double](repeating: 0, count: B)
-        for (bIdx, vCmd) in pendingVisionCmds {
-            perItemVisionMs[bIdx] += try MetalPipelineLibrary.verifyCompleted(vCmd, stage: "BidirLMMetalEmbedder.vision")
+        for chunk in visionBatch.commands {
+            let ms = try MetalPipelineLibrary.verifyCompleted(chunk.commandBuffer, stage: "BidirLMMetalEmbedder.vision")
+            let totalP = max(1, chunk.itemPatches.reduce(0) { $0 + $1.patches })
+            for (itemIndex, patches) in chunk.itemPatches {
+                let bIdx = rawImageBatchIndices[itemIndex]
+                perItemVisionMs[bIdx] += ms * (Double(patches) / Double(totalP))
+            }
         }
         var perItemAudioMs = [Double](repeating: 0, count: B)
-        for (bIdx, aCmd) in pendingAudioCmds {
-            perItemAudioMs[bIdx] += try MetalPipelineLibrary.verifyCompleted(aCmd, stage: "BidirLMMetalEmbedder.audio")
+        for chunk in audioBatch.commands {
+            let ms = try MetalPipelineLibrary.verifyCompleted(chunk.commandBuffer, stage: "BidirLMMetalEmbedder.audio")
+            let totalT = max(1, chunk.itemTokens.reduce(0) { $0 + $1.tokens })
+            for (itemIndex, tokens) in chunk.itemTokens {
+                let bIdx = rawAudioBatchIndices[itemIndex]
+                perItemAudioMs[bIdx] += ms * (Double(tokens) / Double(totalT))
+            }
         }
 
         let perItemBbMs = totalBackboneMs / Double(B)

@@ -346,40 +346,32 @@ public final class MetalAudioEncoder: @unchecked Sendable {
         }
     }
 
-    /// Encode prepared audio into a newly submitted (non-blocking) `MTLCommandBuffer` on `queue`.
-    internal func enqueueEncode(
-        prepared prep: PreparedCPU,
-        useDedicatedStaging: Bool = false
-    ) throws -> (commandBuffer: MTLCommandBuffer, outBuf: MTLBuffer) {
+    /// Result of enqueuing one or more raw audio clips as memory-bounded batched Audio Transformer passes.
+    internal struct BatchSubmission {
+        internal struct Slice {
+            let outBuf: MTLBuffer
+            let tokenOffset: Int
+            let numTokens: Int
+        }
+        internal struct ChunkCommand {
+            let commandBuffer: MTLCommandBuffer
+            let itemTokens: [(itemIndex: Int, tokens: Int)]
+        }
+        let slices: [Slice]
+        let commands: [ChunkCommand]
+    }
+
+    private func encodeClipCNN(
+        enc: MTLComputeCommandEncoder,
+        prep: PreparedCPU,
+        melB: MTLBuffer,
+        tokChunkB: MTLBuffer,
+        tokPosB: MTLBuffer,
+        baseTokenOffset: Int
+    ) throws {
         let nChunks = prep.numChunks
         let maxChunkFrames = prep.maxChunkFrames
-        let T = prep.totalTokens
         let maxBatchChunks = profile.maxAudioConvBatchChunks
-
-        try ensureScratch(chunks: nChunks, maxChunkFrames: maxChunkFrames, totalTokens: T, needSharedStaging: !useDedicatedStaging)
-
-        let melB, tokChunkB, tokPosB, tDescB: MTLBuffer
-        if useDedicatedStaging {
-            melB = try makeDedicatedShared(prep.chunksFP16, label: "audio.staging.mel")
-            tokChunkB = try makeDedicatedShared(prep.tokChunk, label: "audio.staging.tokChunk")
-            tokPosB = try makeDedicatedShared(prep.tokPos, label: "audio.staging.tokPos")
-            tDescB = try makeDedicatedShared(prep.tiles, label: "audio.staging.tileDescs")
-        } else {
-            prep.chunksFP16.withUnsafeBytes { _ = memcpy(melChunksBuf!.contents(), $0.baseAddress!, $0.count) }
-            memcpy(tokChunkBuf!.contents(), prep.tokChunk, T * 4)
-            memcpy(tokPosBuf!.contents(), prep.tokPos, T * 4)
-            let tileBytes = prep.tiles.count * MemoryLayout<VarlenTileDesc>.stride
-            if tileDescBuf!.length < tileBytes {
-                tileDescBuf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: tileBytes, options: .storageModeShared, label: "audio.tileDesc")
-            }
-            prep.tiles.withUnsafeBytes { _ = memcpy(tileDescBuf!.contents(), $0.baseAddress!, $0.count) }
-            melB = melChunksBuf!
-            tokChunkB = tokChunkBuf!
-            tokPosB = tokPosBuf!
-            tDescB = tileDescBuf!
-        }
-
-        let outBuf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: T * 2048 * 2, options: .storageModeShared, label: "audio.out")
 
         let h1 = 64
         let w1 = (maxChunkFrames - 1) / 2 + 1
@@ -395,32 +387,14 @@ public final class MetalAudioEncoder: @unchecked Sendable {
         let im2col = im2colBuf!
         let validC = validConvBuf!
         let x32 = xFP32!
-        let norm16 = normedFP16!
-        let qH = qHead!
-        let kH = kHead!
-        let vH = vHead!
-        let attn16 = attnOutFP16!
-        let mlp16 = mlpFP16!
 
         let psoConv1 = try pso.pso(.audioConv2DS2C1)
         let psoIm2Col = try pso.pso(.audioIm2ColS2NHWC)
         let psoPackValid = try pso.pso(.audioConv3PackValid)
-        let psoSinusoid = try pso.pso(.audioAddSinusoidPos)
-        let psoLN = try pso.pso(.layerNormFP32ToFP16)
-        let psoQkvSplit = try pso.pso(.towerQKVSplit)
-        let psoAttn = try pso.pso(.flashAttn2TowerWindowed)
 
-        guard let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder()
-        else {
-            throw MetalEngineError.commandBufferFailed(stage: "MetalAudioEncoder.encode")
-        }
-
-        // 1–3. Micro-batched Conv2d #1 -> #2 -> #3 -> PackValid into validConvBuf [T, 7680]
-        //      Caps CNN scratch at `<= maxBatchChunks` (~21-41 MiB) for arbitrary audio duration.
         let chunkMelBytes = 128 * maxChunkFrames * 2
         var chunkStart = 0
-        var tokenOffset = 0
+        var localTokOffset = 0
         while chunkStart < nChunks {
             let batchChunks = min(maxBatchChunks, nChunks - chunkStart)
             var batchTokens = 0
@@ -428,7 +402,6 @@ public final class MetalAudioEncoder: @unchecked Sendable {
                 batchTokens += prep.afterCnnPerChunk[c]
             }
 
-            // Conv2d #1 (1 -> 480, k=3, s=2, p=1) + bias + exact GELU -> NHWC [batchChunks, 64, w1, 480]
             var c1p = AudioConv1Params(numChunks: UInt32(batchChunks), inH: 128, inW: UInt32(maxChunkFrames), outH: UInt32(h1), outW: UInt32(w1))
             enc.setComputePipelineState(psoConv1)
             enc.setBuffer(melB, offset: chunkStart * chunkMelBytes, index: 0)
@@ -441,7 +414,6 @@ public final class MetalAudioEncoder: @unchecked Sendable {
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
 
-            // Conv2d #2 (480 -> 480) via NHWC im2col + FP16 MPP GEMM
             var im2p = AudioIm2ColParams(numChunks: UInt32(batchChunks), inH: UInt32(h1), inW: UInt32(w1), outH: UInt32(h2), outW: UInt32(w2))
             enc.setComputePipelineState(psoIm2Col)
             enc.setBuffer(c1Out, offset: 0, index: 0)
@@ -456,7 +428,6 @@ public final class MetalAudioEncoder: @unchecked Sendable {
                 resid: x32, outFP32: x32, outFP16: c2Out, M: batchChunks * h2 * w2, N: 480, K: 4320, mode: 3
             )
 
-            // Conv2d #3 (480 -> 480) via NHWC im2col + FP16 MPP GEMM -> c3Out (aliases c1Out)
             var im3p = AudioIm2ColParams(numChunks: UInt32(batchChunks), inH: UInt32(h2), inW: UInt32(w2), outH: UInt32(h3), outW: UInt32(w3))
             enc.setComputePipelineState(psoIm2Col)
             enc.setBuffer(c2Out, offset: 0, index: 0)
@@ -471,10 +442,9 @@ public final class MetalAudioEncoder: @unchecked Sendable {
                 resid: x32, outFP32: x32, outFP16: c3Out, M: batchChunks * h3 * w3, N: 480, K: 4320, mode: 3
             )
 
-            // Pack valid frames of this micro-batch directly into validC[tokenOffset..<tokenOffset+batchTokens]
             var pkP = AudioPackValidParams(
                 batchTokens: UInt32(batchTokens), outH: 16, outW: UInt32(w3),
-                chunkBase: UInt32(chunkStart), tokenOffset: UInt32(tokenOffset)
+                chunkBase: UInt32(chunkStart), tokenOffset: UInt32(baseTokenOffset + localTokOffset)
             )
             enc.setComputePipelineState(psoPackValid)
             enc.setBuffer(c3Out, offset: 0, index: 0)
@@ -488,8 +458,32 @@ public final class MetalAudioEncoder: @unchecked Sendable {
             )
 
             chunkStart += batchChunks
-            tokenOffset += batchTokens
+            localTokOffset += batchTokens
         }
+    }
+
+    private func encodeAudioTransformer(
+        enc: MTLComputeCommandEncoder,
+        totalTokens T: Int,
+        tokPosB: MTLBuffer,
+        tDescB: MTLBuffer,
+        numTiles: Int,
+        outBuf: MTLBuffer
+    ) throws {
+        let W = store.buffer
+        let validC = validConvBuf!
+        let x32 = xFP32!
+        let norm16 = normedFP16!
+        let qH = qHead!
+        let kH = kHead!
+        let vH = vHead!
+        let attn16 = attnOutFP16!
+        let mlp16 = mlpFP16!
+
+        let psoSinusoid = try pso.pso(.audioAddSinusoidPos)
+        let psoLN = try pso.pso(.layerNormFP32ToFP16)
+        let psoQkvSplit = try pso.pso(.towerQKVSplit)
+        let psoAttn = try pso.pso(.flashAttn2TowerWindowed)
 
         // 4. conv_out [T, 7680] -> [T, 1024] FP32 + per-chunk FP32 sinusoid pos
         try dispatchLinear(
@@ -509,7 +503,7 @@ public final class MetalAudioEncoder: @unchecked Sendable {
 
         // 5. 24 Bidirectional Audio Transformer Layers (LayerNorm eps=1e-5, exact GELU, no RoPE)
         var lnP = LayerNormParams(N: UInt32(T), dim: 1024, eps: 1e-5)
-        var attnP = TowerAttnParams(N: UInt32(T), numTiles: UInt32(prep.tiles.count), applyRope: 0)
+        var attnP = TowerAttnParams(N: UInt32(T), numTiles: UInt32(numTiles), applyRope: 0)
 
         for L in layers {
             enc.setComputePipelineState(psoLN)
@@ -542,7 +536,7 @@ public final class MetalAudioEncoder: @unchecked Sendable {
             enc.setBuffer(tDescB, offset: 0, index: 3)
             enc.setBuffer(attn16, offset: 0, index: 4)
             enc.setBytes(&attnP, length: MemoryLayout<TowerAttnParams>.size, index: 5)
-            enc.dispatchThreadgroups(MTLSize(width: prep.tiles.count, height: 16, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchThreadgroups(MTLSize(width: numTiles, height: 16, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
             try dispatchLinear(
                 enc: enc, A: attn16, weight: L.outW, bias: W, biasOff: L.outB,
@@ -585,10 +579,158 @@ public final class MetalAudioEncoder: @unchecked Sendable {
             enc: enc, A: mlp16, weight: proj2W, bias: W, biasOff: proj2B,
             resid: x32, outFP32: x32, outFP16: outBuf, M: T, N: 2048, K: 1024, mode: 4
         )
+    }
+
+    /// Encode prepared audio into a newly submitted (non-blocking) `MTLCommandBuffer` on `queue`.
+    internal func enqueueEncode(
+        prepared prep: PreparedCPU,
+        useDedicatedStaging: Bool = false
+    ) throws -> (commandBuffer: MTLCommandBuffer, outBuf: MTLBuffer) {
+        let nChunks = prep.numChunks
+        let maxChunkFrames = prep.maxChunkFrames
+        let T = prep.totalTokens
+
+        try ensureScratch(chunks: nChunks, maxChunkFrames: maxChunkFrames, totalTokens: T, needSharedStaging: !useDedicatedStaging)
+
+        let melB, tokChunkB, tokPosB, tDescB: MTLBuffer
+        if useDedicatedStaging {
+            melB = try makeDedicatedShared(prep.chunksFP16, label: "audio.staging.mel")
+            tokChunkB = try makeDedicatedShared(prep.tokChunk, label: "audio.staging.tokChunk")
+            tokPosB = try makeDedicatedShared(prep.tokPos, label: "audio.staging.tokPos")
+            tDescB = try makeDedicatedShared(prep.tiles, label: "audio.staging.tileDescs")
+        } else {
+            prep.chunksFP16.withUnsafeBytes { _ = memcpy(melChunksBuf!.contents(), $0.baseAddress!, $0.count) }
+            memcpy(tokChunkBuf!.contents(), prep.tokChunk, T * 4)
+            memcpy(tokPosBuf!.contents(), prep.tokPos, T * 4)
+            let tileBytes = prep.tiles.count * MemoryLayout<VarlenTileDesc>.stride
+            if tileDescBuf!.length < tileBytes {
+                tileDescBuf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: tileBytes, options: .storageModeShared, label: "audio.tileDesc")
+            }
+            prep.tiles.withUnsafeBytes { _ = memcpy(tileDescBuf!.contents(), $0.baseAddress!, $0.count) }
+            melB = melChunksBuf!
+            tokChunkB = tokChunkBuf!
+            tokPosB = tokPosBuf!
+            tDescB = tileDescBuf!
+        }
+
+        let outBuf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: T * 2048 * 2, options: .storageModeShared, label: "audio.out")
+
+        guard let cmd = queue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder()
+        else {
+            throw MetalEngineError.commandBufferFailed(stage: "MetalAudioEncoder.encode")
+        }
+
+        try encodeClipCNN(enc: enc, prep: prep, melB: melB, tokChunkB: tokChunkB, tokPosB: tokPosB, baseTokenOffset: 0)
+        try encodeAudioTransformer(enc: enc, totalTokens: T, tokPosB: tokPosB, tDescB: tDescB, numTiles: prep.tiles.count, outBuf: outBuf)
 
         enc.endEncoding()
         cmd.commit()
         return (cmd, outBuf)
+    }
+
+    /// Encode multiple audio clips in memory-bounded batched Audio Transformer passes: each clip runs its
+    /// own exact-width CNN micro-batch directly into `validConvBuf[tokOffset...]`, then all clips share
+    /// ONE 24-layer Transformer + projection pass with per-clip `VarlenTileDesc` attention isolation.
+    internal func enqueueEncodeBatch(prepared items: [PreparedCPU]) throws -> BatchSubmission {
+        guard !items.isEmpty else { return BatchSubmission(slices: [], commands: []) }
+        if items.count == 1 {
+            let item = items[0]
+            let (cmd, outBuf) = try enqueueEncode(prepared: item, useDedicatedStaging: false)
+            return BatchSubmission(
+                slices: [BatchSubmission.Slice(outBuf: outBuf, tokenOffset: 0, numTokens: item.totalTokens)],
+                commands: [BatchSubmission.ChunkCommand(commandBuffer: cmd, itemTokens: [(0, item.totalTokens)])]
+            )
+        }
+
+        let maxBatchTokens = profile.workingSetGiB <= 16.0 ? 1024 : 2048
+        var slices = [BatchSubmission.Slice]()
+        slices.reserveCapacity(items.count)
+        var commands = [BatchSubmission.ChunkCommand]()
+
+        var idx = 0
+        while idx < items.count {
+            var chunkIndices = [Int]()
+            var chunkTokens = 0
+            var maxClipChunks = 1
+            var maxClipFrames = 1
+            while idx < items.count {
+                let t = items[idx].totalTokens
+                if !chunkIndices.isEmpty && (chunkTokens + t) > maxBatchTokens {
+                    break
+                }
+                chunkIndices.append(idx)
+                chunkTokens += t
+                maxClipChunks = max(maxClipChunks, items[idx].numChunks)
+                maxClipFrames = max(maxClipFrames, items[idx].maxChunkFrames)
+                idx += 1
+            }
+
+            if chunkIndices.count == 1 {
+                let itemIdx = chunkIndices[0]
+                let item = items[itemIdx]
+                let (cmd, outBuf) = try enqueueEncode(prepared: item, useDedicatedStaging: true)
+                slices.append(BatchSubmission.Slice(outBuf: outBuf, tokenOffset: 0, numTokens: item.totalTokens))
+                commands.append(BatchSubmission.ChunkCommand(commandBuffer: cmd, itemTokens: [(itemIdx, item.totalTokens)]))
+                continue
+            }
+
+            try ensureScratch(chunks: maxClipChunks, maxChunkFrames: maxClipFrames, totalTokens: chunkTokens, needSharedStaging: false)
+
+            var allTokChunk = [Int32](); allTokChunk.reserveCapacity(chunkTokens)
+            var allTokPos = [Int32](); allTokPos.reserveCapacity(chunkTokens)
+            var allTiles = [VarlenTileDesc]()
+            var itemTokens = [(itemIndex: Int, tokens: Int)]()
+            itemTokens.reserveCapacity(chunkIndices.count)
+
+            var runningTokOff = 0
+            for itemIdx in chunkIndices {
+                let item = items[itemIdx]
+                allTokChunk.append(contentsOf: item.tokChunk)
+                allTokPos.append(contentsOf: item.tokPos)
+                let off32 = UInt32(runningTokOff)
+                for t in item.tiles {
+                    allTiles.append(VarlenTileDesc(
+                        segStart: t.segStart + off32,
+                        segEnd: t.segEnd + off32,
+                        q0: t.q0 + off32
+                    ))
+                }
+                itemTokens.append((itemIdx, item.totalTokens))
+                runningTokOff += item.totalTokens
+            }
+
+            let tokChunkB = try makeDedicatedShared(allTokChunk, label: "audio.batch.tokChunk")
+            let tokPosB = try makeDedicatedShared(allTokPos, label: "audio.batch.tokPos")
+            let tDescB = try makeDedicatedShared(allTiles, label: "audio.batch.tileDesc")
+            let outBuf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: chunkTokens * 2048 * 2, options: .storageModeShared, label: "audio.batch.out")
+
+            guard let cmd = queue.makeCommandBuffer(),
+                  let enc = cmd.makeComputeCommandEncoder()
+            else {
+                throw MetalEngineError.commandBufferFailed(stage: "MetalAudioEncoder.encodeBatch")
+            }
+
+            var tokOff = 0
+            for itemIdx in chunkIndices {
+                let prep = items[itemIdx]
+                let melB = try makeDedicatedShared(prep.chunksFP16, label: "audio.batch.mel")
+                try encodeClipCNN(enc: enc, prep: prep, melB: melB, tokChunkB: tokChunkB, tokPosB: tokPosB, baseTokenOffset: tokOff)
+                slices.append(BatchSubmission.Slice(outBuf: outBuf, tokenOffset: tokOff, numTokens: prep.totalTokens))
+                tokOff += prep.totalTokens
+            }
+
+            try encodeAudioTransformer(
+                enc: enc, totalTokens: chunkTokens,
+                tokPosB: tokPosB, tDescB: tDescB, numTiles: allTiles.count, outBuf: outBuf
+            )
+
+            enc.endEncoding()
+            cmd.commit()
+            commands.append(BatchSubmission.ChunkCommand(commandBuffer: cmd, itemTokens: itemTokens))
+        }
+
+        return BatchSubmission(slices: slices, commands: commands)
     }
 
     /// Encode mono 16 kHz Float32 audio samples into GPU-resident `[numTokens, 2048]` FP16 embeddings.
