@@ -9,12 +9,12 @@ private func usage(exitCode: Int32 = 2) -> Never {
 
     Commands:
       probe       --bundle <dir> | (--weights <file> --tokenizer <file>) [--profile <preset>] [--nax-mode auto|native|tiled] [--out <json>]
-      embed       --bundle <dir> | (--weights <file> --tokenizer <file>) [--text <str>]... [--image <path>]... [--audio <path>]... [--prompt <str>] [--normalize] [--no-exif] [--out <json>]
-      embed-batch --bundle <dir> | (--weights <file> --tokenizer <file>) [--input <jsonl|->] [--batch-size <N>] [--normalize] [--no-exif] [--profile <preset>] [--nax-mode auto|native|tiled] [--out <jsonl>]
+      embed       --bundle <dir> | (--weights <file> --tokenizer <file>) [--text <str>]... [--image <path>]... [--video <path>]... [--audio <path>]... [--video-fps <f> | --video-frames <n>] [--video-max-frames <n>] [--video-max-pixels <n>] [--prompt <str>] [--normalize] [--no-exif] [--out <json>]
+      embed-batch --bundle <dir> | (--weights <file> --tokenizer <file>) [--input <jsonl|->] [--batch-size <N>] [--video-fps <f> | --video-frames <n>] [--video-max-frames <n>] [--video-max-pixels <n>] [--normalize] [--no-exif] [--profile <preset>] [--nax-mode auto|native|tiled] [--out <jsonl>]
       gate        --bundle <dir> | (--weights <file> --tokenizer <file>) --manifest <path> --repo-root <dir> [--dump-towers] [--profile <preset>] [--nax-mode auto|native|tiled] --out <json> [--out-bin <bin>]
-      bench       --bundle <dir> | (--weights <file> --tokenizer <file>) [--image <path>]... [--audio <path>]... [--profile <preset>] [--nax-mode auto|native|tiled] [--out <json>]
+      bench       --bundle <dir> | (--weights <file> --tokenizer <file>) [--image <path>]... [--video <path>]... [--audio <path>]... [--video-fps <f> | --video-frames <n>] [--profile <preset>] [--nax-mode auto|native|tiled] [--out <json>]
 
-    Note: `embed` preserves the exact CLI order and multiplicity of `--text`, `--image`, and `--audio`.
+    Note: `embed` preserves the exact CLI order and multiplicity of `--text`, `--image`, `--video`, and `--audio`.
 
     """, stderr)
     exit(exitCode)
@@ -28,6 +28,7 @@ private func failArgs(_ message: String) -> Never {
 private enum OrderedMediaArg {
     case text(String)
     case image(String)
+    case video(String)
     case audio(String)
 }
 
@@ -44,16 +45,22 @@ private struct ParsedArgs {
     var prompt: String?
     var input: String?
     var batchSize: Int = 16
+    var videoFPS: Double?
+    var videoFrames: Int?
+    var videoMaxFrames: Int = VideoGeometry.defaultMaxFrames
+    var videoMaxPixels: Int?
     var normalize = false
     var dumpTowers = false
     var applyExif = true
     var orderedMedia: [OrderedMediaArg] = []
     var images: [String] = []
+    var videos: [String] = []
     var audios: [String] = []
 }
 
 private func parseArgs(command: String, args: [String]) -> ParsedArgs {
     let commonValueKeys: Set<String> = ["bundle", "weights", "tokenizer", "profile", "nax-mode", "out"]
+    let videoOptKeys: Set<String> = ["video-fps", "video-frames", "video-max-frames", "video-max-pixels"]
     let allowedValueKeys: Set<String>
     let allowedBoolFlags: Set<String>
 
@@ -62,16 +69,16 @@ private func parseArgs(command: String, args: [String]) -> ParsedArgs {
         allowedValueKeys = commonValueKeys
         allowedBoolFlags = []
     case "embed":
-        allowedValueKeys = commonValueKeys.union(["text", "image", "audio", "prompt"])
+        allowedValueKeys = commonValueKeys.union(["text", "image", "video", "audio", "prompt"]).union(videoOptKeys)
         allowedBoolFlags = ["normalize", "no-exif"]
     case "embed-batch":
-        allowedValueKeys = commonValueKeys.union(["input", "batch-size"])
+        allowedValueKeys = commonValueKeys.union(["input", "batch-size"]).union(videoOptKeys)
         allowedBoolFlags = ["normalize", "no-exif"]
     case "gate":
         allowedValueKeys = commonValueKeys.union(["manifest", "repo-root", "out-bin"])
         allowedBoolFlags = ["dump-towers"]
     case "bench":
-        allowedValueKeys = commonValueKeys.union(["image", "audio"])
+        allowedValueKeys = commonValueKeys.union(["image", "video", "audio"]).union(videoOptKeys)
         allowedBoolFlags = ["no-exif"]
     default:
         failArgs("Unknown command '\(command)'")
@@ -122,11 +129,34 @@ private func parseArgs(command: String, args: [String]) -> ParsedArgs {
                 failArgs("Invalid --batch-size '\(val)' (must be a positive integer)")
             }
             p.batchSize = n
+        case "video-fps":
+            guard let f = Double(val), f > 0, f.isFinite else {
+                failArgs("Invalid --video-fps '\(val)' (must be a positive number)")
+            }
+            p.videoFPS = f
+        case "video-frames":
+            guard let n = Int(val), n >= VideoGeometry.temporalPatchSize else {
+                failArgs("Invalid --video-frames '\(val)' (must be an integer >= 2)")
+            }
+            p.videoFrames = n
+        case "video-max-frames":
+            guard let n = Int(val), n >= VideoGeometry.temporalPatchSize else {
+                failArgs("Invalid --video-max-frames '\(val)' (must be an integer >= 2)")
+            }
+            p.videoMaxFrames = n
+        case "video-max-pixels":
+            guard let n = Int(val), n >= VideoGeometry.defaultMinPixels else {
+                failArgs("Invalid --video-max-pixels '\(val)' (must be >= \(VideoGeometry.defaultMinPixels))")
+            }
+            p.videoMaxPixels = n
         case "text":
             p.orderedMedia.append(.text(val))
         case "image":
             p.orderedMedia.append(.image(val))
             p.images.append(val)
+        case "video":
+            p.orderedMedia.append(.video(val))
+            p.videos.append(val)
         case "audio":
             p.orderedMedia.append(.audio(val))
             p.audios.append(val)
@@ -134,6 +164,9 @@ private func parseArgs(command: String, args: [String]) -> ParsedArgs {
             failArgs("Unhandled flag '--\(key)'")
         }
         i += 2
+    }
+    if p.videoFPS != nil && p.videoFrames != nil {
+        failArgs("Specify at most one of --video-fps or --video-frames")
     }
     return p
 }
@@ -240,7 +273,7 @@ private func runProbe(_ p: ParsedArgs) throws {
 
 private func runEmbed(_ p: ParsedArgs) throws {
     guard !p.orderedMedia.isEmpty else {
-        failArgs("`embed` requires at least one --text, --image, or --audio argument")
+        failArgs("`embed` requires at least one --text, --image, --video, or --audio argument")
     }
     let emb = try makeEmbedder(p)
     var parts = [BidirLMMetalEmbedder.MultimodalPart]()
@@ -253,6 +286,14 @@ private func runEmbed(_ p: ParsedArgs) throws {
             parts.append(.image(try BidirLMMetalEmbedder.ImageInput(
                 url: URL(fileURLWithPath: path),
                 applyExifOrientation: p.applyExif
+            )))
+        case .video(let path):
+            parts.append(.video(try BidirLMMetalEmbedder.VideoInput(
+                url: URL(fileURLWithPath: path),
+                fps: p.videoFPS,
+                numFrames: p.videoFrames,
+                maxFrames: p.videoMaxFrames,
+                maxPixels: p.videoMaxPixels
             )))
         case .audio(let path):
             parts.append(.audio(try BidirLMMetalEmbedder.AudioInput(url: URL(fileURLWithPath: path))))
@@ -361,6 +402,17 @@ private func runEmbedBatch(_ p: ParsedArgs) throws {
                         throw NSError(domain: "bidirlm-cli", code: 2, userInfo: [NSLocalizedDescriptionKey: "Line \(lineNo + 1): image part missing 'image' or 'path'"])
                     }
                     parts.append(.image(try .init(url: URL(fileURLWithPath: path), applyExifOrientation: p.applyExif)))
+                case "video":
+                    guard let path = part["video"] as? String ?? part["path"] as? String else {
+                        throw NSError(domain: "bidirlm-cli", code: 2, userInfo: [NSLocalizedDescriptionKey: "Line \(lineNo + 1): video part missing 'video' or 'path'"])
+                    }
+                    let fps = (part["fps"] as? NSNumber)?.doubleValue ?? p.videoFPS
+                    let numF = (part["num_frames"] as? NSNumber)?.intValue ?? p.videoFrames
+                    let maxF = (part["max_frames"] as? NSNumber)?.intValue ?? p.videoMaxFrames
+                    let maxPx = (part["max_pixels"] as? NSNumber)?.intValue ?? p.videoMaxPixels
+                    parts.append(.video(try .init(
+                        url: URL(fileURLWithPath: path), fps: fps, numFrames: numF, maxFrames: maxF, maxPixels: maxPx
+                    )))
                 case "audio":
                     guard let path = part["audio"] as? String ?? part["path"] as? String else {
                         throw NSError(domain: "bidirlm-cli", code: 2, userInfo: [NSLocalizedDescriptionKey: "Line \(lineNo + 1): audio part missing 'audio' or 'path'"])
@@ -373,6 +425,15 @@ private func runEmbedBatch(_ p: ParsedArgs) throws {
         } else {
             if let imgPath = obj["image"] as? String {
                 parts.append(.image(try .init(url: URL(fileURLWithPath: imgPath), applyExifOrientation: p.applyExif)))
+            }
+            if let vidPath = obj["video"] as? String {
+                let fps = (obj["fps"] as? NSNumber)?.doubleValue ?? p.videoFPS
+                let numF = (obj["num_frames"] as? NSNumber)?.intValue ?? p.videoFrames
+                let maxF = (obj["max_frames"] as? NSNumber)?.intValue ?? p.videoMaxFrames
+                let maxPx = (obj["max_pixels"] as? NSNumber)?.intValue ?? p.videoMaxPixels
+                parts.append(.video(try .init(
+                    url: URL(fileURLWithPath: vidPath), fps: fps, numFrames: numF, maxFrames: maxF, maxPixels: maxPx
+                )))
             }
             if let audPath = obj["audio"] as? String {
                 parts.append(.audio(try .init(url: URL(fileURLWithPath: audPath))))
@@ -408,7 +469,25 @@ private func runGate(_ p: ParsedArgs) throws {
     let manifest = try JSONSerialization.jsonObject(with: manifestData) as! [String: Any]
     let imagesMap = manifest["images"] as! [String: String]
     let audiosMap = manifest["audios"] as! [String: [String: Any]]
+    let videosMap = (manifest["videos"] as? [String: [String: Any]]) ?? [:]
     let items = manifest["items"] as! [[String: Any]]
+
+    func loadManifestVideo(_ info: [String: Any]) throws -> BidirLMMetalEmbedder.VideoInput {
+        if let frameRels = info["frames"] as? [String] {
+            let frames = try frameRels.map { rel in
+                try BidirLMMetalEmbedder.ImageInput(url: repoRoot.appendingPathComponent(rel), applyExifOrientation: false)
+            }
+            let fps = (info["fps"] as? NSNumber)?.doubleValue ?? VideoGeometry.defaultFPS
+            let ts = (info["frame_timestamps"] as? [NSNumber])?.map(\.doubleValue)
+            return try BidirLMMetalEmbedder.VideoInput(frames: frames, fps: fps, frameTimestampsSeconds: ts)
+        }
+        let rel = info["path"] as! String
+        let fps = (info["fps"] as? NSNumber)?.doubleValue
+        let numF = (info["num_frames"] as? NSNumber)?.intValue
+        return try BidirLMMetalEmbedder.VideoInput(
+            url: repoRoot.appendingPathComponent(rel), fps: fps, numFrames: numF
+        )
+    }
 
     var binData = Data()
     var binEntries = [String: [String: Any]]()
@@ -424,8 +503,9 @@ private func runGate(_ p: ParsedArgs) throws {
         return out
     }
 
-    // 1. Optional tower dumps (Vision + DeepStack + Audio)
+    // 1. Optional tower dumps (Vision + DeepStack + Video + Audio)
     var visionBench = [String: [String: Any]]()
+    var videoBench = [String: [String: Any]]()
     var audioBench = [String: [String: Any]]()
     if p.dumpTowers {
         for (name, rel) in imagesMap.sorted(by: { $0.key < $1.key }) {
@@ -439,6 +519,21 @@ private func runGate(_ p: ParsedArgs) throws {
             visionBench[name] = [
                 "grid_thw": [enc.gridTHW.0, enc.gridTHW.1, enc.gridTHW.2],
                 "num_tokens": n,
+                "gpu_ms": enc.gpuMs,
+            ]
+        }
+        for (name, info) in videosMap.sorted(by: { $0.key < $1.key }) {
+            let vidIn = try loadManifestVideo(info)
+            _ = try emb.encodeVideo(vidIn) // warm
+            let enc = try emb.encodeVideo(vidIn)
+            let n = enc.numTokens
+            appendFloat32("vid_emb__\(name)", shape: [n, 2048], floats: readFP16AsFloat32(enc.buffer, count: n * 2048))
+            appendFloat32("vid_ds0__\(name)", shape: [n, 2048], floats: readFP16AsFloat32(enc.deepstack0, count: n * 2048))
+            appendFloat32("vid_ds1__\(name)", shape: [n, 2048], floats: readFP16AsFloat32(enc.deepstack1, count: n * 2048))
+            videoBench[name] = [
+                "grid_thw": [enc.gridTHW.0, enc.gridTHW.1, enc.gridTHW.2],
+                "num_tokens": n,
+                "slice_timestamps": enc.sliceTimestamps,
                 "gpu_ms": enc.gpuMs,
             ]
         }
@@ -475,6 +570,9 @@ private func runGate(_ p: ParsedArgs) throws {
         case "image":
             let rel = imagesMap[item["image"] as! String]!
             req = .image(try .init(url: repoRoot.appendingPathComponent(rel)))
+        case "video":
+            let info = videosMap[item["video"] as! String]!
+            req = .video(try loadManifestVideo(info))
         case "audio":
             let rel = audiosMap[item["audio"] as! String]!["path"] as! String
             req = .audio(try .init(url: repoRoot.appendingPathComponent(rel)))
@@ -488,6 +586,9 @@ private func runGate(_ p: ParsedArgs) throws {
                 case "image":
                     let rel = imagesMap[mp["image"] as! String]!
                     parts.append(.image(try .init(url: repoRoot.appendingPathComponent(rel))))
+                case "video":
+                    let info = videosMap[mp["video"] as! String]!
+                    parts.append(.video(try loadManifestVideo(info)))
                 case "audio":
                     let rel = audiosMap[mp["audio"] as! String]!["path"] as! String
                     parts.append(.audio(try .init(url: repoRoot.appendingPathComponent(rel))))
@@ -563,6 +664,7 @@ private func runGate(_ p: ParsedArgs) throws {
         "packed_batch_cos_vs_single": batchCheck,
         "packed_batch_min_cos": Double(minBatchCos),
         "vision_bench": visionBench,
+        "video_bench": videoBench,
         "audio_bench": audioBench,
         "items": itemRecords,
         "bin_entries": binEntries,
@@ -653,6 +755,49 @@ private func runBench(_ p: ParsedArgs) throws {
         results.append(try benchSingle("custom_image_\(url.lastPathComponent)", iters: 5) { try emb.embedImage(inp) })
     }
 
+    // Batched Vision tower benchmark (4 x 256x256 in a single batched ViT + backbone pass)
+    let imgBatchReqs = (0..<4).map { i -> BidirLMMetalEmbedder.EmbedRequest in
+        let rgb = [UInt8](repeating: UInt8(64 + i * 40), count: 256 * 256 * 3)
+        return .image(.init(rgb: rgb, width: 256, height: 256))
+    }
+    _ = try emb.embedBatch(imgBatchReqs)
+    var imgBatchWalls = [Double](), imgBatchVis = [Double](), imgBatchBb = [Double]()
+    for _ in 0..<5 {
+        let t0 = ContinuousClock.now
+        let rs = try emb.embedBatch(imgBatchReqs)
+        let dt = ContinuousClock.now - t0
+        imgBatchWalls.append((Double(dt.components.seconds) + Double(dt.components.attoseconds) * 1e-18) * 1000.0)
+        imgBatchVis.append(rs.reduce(0.0) { $0 + $1.visionMs })
+        imgBatchBb.append(rs[0].backboneMs * Double(imgBatchReqs.count))
+    }
+    let imgBatchP50 = median(imgBatchWalls)
+    results.append([
+        "label": "batch_img_4x_256",
+        "batch_size": 4,
+        "wall_total_p50_ms": imgBatchP50,
+        "wall_per_item_ms": imgBatchP50 / 4.0,
+        "gpu_vision_total_p50_ms": median(imgBatchVis),
+        "gpu_backbone_total_p50_ms": median(imgBatchBb),
+        "emb_per_sec": 4_000.0 / max(imgBatchP50, 0.001),
+    ])
+
+    // Multi-frame video benchmark (4 frames @ 320x240, 2 fps -> 2 temporal slices)
+    let synthFrames: [[UInt8]] = (0..<4).map { f in
+        [UInt8](repeating: UInt8(40 + f * 50), count: 320 * 240 * 3)
+    }
+    let vidSynth = try BidirLMMetalEmbedder.VideoInput(framesRGB: synthFrames, width: 320, height: 240, fps: 2.0)
+    _ = try emb.embedVideo(vidSynth)
+    results.append(try benchSingle("video_4f_320x240", iters: 5) { try emb.embedVideo(vidSynth) })
+
+    for path in p.videos {
+        let url = URL(fileURLWithPath: path)
+        let inp = try BidirLMMetalEmbedder.VideoInput(
+            url: url, fps: p.videoFPS, numFrames: p.videoFrames, maxFrames: p.videoMaxFrames, maxPixels: p.videoMaxPixels
+        )
+        _ = try emb.embedVideo(inp)
+        results.append(try benchSingle("custom_video_\(url.lastPathComponent)", iters: 5) { try emb.embedVideo(inp) })
+    }
+
     for (lbl, dur) in [("audio_2s", 2.0), ("audio_5p2s", 5.2), ("audio_9p5s", 9.5)] {
         let n = Int(16_000.0 * dur)
         let wav = (0..<n).map { i in Float(sin(2.0 * Double.pi * 440.0 * Double(i) / 16_000.0)) }
@@ -660,6 +805,34 @@ private func runBench(_ p: ParsedArgs) throws {
         _ = try emb.embedAudio(inp)
         results.append(try benchSingle(lbl, iters: 5) { try emb.embedAudio(inp) })
     }
+
+    // Batched Audio tower benchmark (4 x 2s clips in a single batched Audio Transformer + backbone pass)
+    let audBatchReqs = (0..<4).map { i -> BidirLMMetalEmbedder.EmbedRequest in
+        let freq = 220.0 * Double(i + 1)
+        let wav = (0..<32_000).map { k in Float(sin(2.0 * Double.pi * freq * Double(k) / 16_000.0)) }
+        return .audio(.init(samples16k: wav))
+    }
+    _ = try emb.embedBatch(audBatchReqs)
+    var audBatchWalls = [Double](), audBatchAud = [Double](), audBatchBb = [Double]()
+    for _ in 0..<5 {
+        let t0 = ContinuousClock.now
+        let rs = try emb.embedBatch(audBatchReqs)
+        let dt = ContinuousClock.now - t0
+        audBatchWalls.append((Double(dt.components.seconds) + Double(dt.components.attoseconds) * 1e-18) * 1000.0)
+        audBatchAud.append(rs.reduce(0.0) { $0 + $1.audioMs })
+        audBatchBb.append(rs[0].backboneMs * Double(audBatchReqs.count))
+    }
+    let audBatchP50 = median(audBatchWalls)
+    results.append([
+        "label": "batch_aud_4x_2s",
+        "batch_size": 4,
+        "wall_total_p50_ms": audBatchP50,
+        "wall_per_item_ms": audBatchP50 / 4.0,
+        "gpu_audio_total_p50_ms": median(audBatchAud),
+        "gpu_backbone_total_p50_ms": median(audBatchBb),
+        "emb_per_sec": 4_000.0 / max(audBatchP50, 0.001),
+    ])
+
     for path in p.audios {
         let url = URL(fileURLWithPath: path)
         let inp = try BidirLMMetalEmbedder.AudioInput(url: url)
