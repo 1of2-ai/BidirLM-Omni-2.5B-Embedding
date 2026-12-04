@@ -9,13 +9,13 @@ Format (`BIDIRM01`):
   [32..32+header_json_len) UTF-8 JSON manifest with exact tensor offsets/dtypes/shapes
   [data_offset..total_file_bytes) 256-byte-aligned raw binary tensor payloads
 
-Recipes (group_size=32):
-  - `affine_q8_g32`    (Standard): All 28 backbone layers in symmetric int8_g32 (~1.40 GiB active),
-                       per-row int8 embeddings, FP16 vision & audio towers (~2.99 GiB total).
-  - `affine_q4_q8_g32` (Compact):  Boundary layers 0 & 27 + all attention in int8_g32, interior
-                       MLPs in asymmetric uint4_g32 (~0.97 GiB active).
-  - `affine_q4_all_g32` (Ultra):   Only boundary layers 0 & 27 in int8_g32, all interior attn+MLP
-                       in uint4_g32 (~0.83 GiB active).
+Recipes (group_size=32, default `int8_g32` vision/audio linear towers; pass `--fp16-towers` for FP16 towers):
+  - `affine_q8_g32`          (Standard): All 28 backbone layers in symmetric int8_g32 (~1.40 GiB active),
+                             per-row int8 embeddings, int8_g32 vision & audio towers (~2.39 GiB total).
+  - `affine_q4_q8_down8_g32` (Compact):  Boundary layers 0/1/26/27 + all attn + all mlp.down in int8_g32,
+                             interior mlp.gate/up in uint4_g32 (~1.15 GiB active, ~2.14 GiB total).
+  - `affine_q4_q8_g32`       (Mid):      Boundary layers 0/27 + all attention in int8_g32, interior MLPs in uint4_g32.
+  - `affine_q4_all_g32`      (Ultra):    Boundary layers 0/27 in int8_g32, all interior attn+MLP in uint4_g32.
 
 Notes:
   - Omits dead `visual.deepstack_merger_list.2` (index 24 is unreachable in 24-block ViT 0..23).
@@ -26,7 +26,6 @@ Notes:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import struct
 import time
@@ -36,73 +35,26 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
+from bidirlm_metal.quant import (
+    GROUP_SIZE,
+    PAGE_SIZE,
+    RECIPES,
+    RECIPE_SUFFIX,
+    TENSOR_ALIGN,
+    UPSTREAM_REPO,
+    UPSTREAM_REVISION,
+    quant_int8_g32,
+    quant_int8_row,
+    quant_uint4_g32,
+    sha256_file,
+    use_int8_for_proj,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
-PAGE_SIZE = 16384
-TENSOR_ALIGN = 256
-GROUP_SIZE = 32
-UPSTREAM_REPO = "BidirLM/BidirLM-Omni-2.5B-Embedding"
-UPSTREAM_REVISION = "447a6e31be61b84443144afda21374339ce408e6"
-
-
-def use_int8_for_proj(recipe: str, layer_idx: int, proj: str) -> bool:
-    """Return True for symmetric int8_g32, False for asymmetric uint4_g32."""
-    if recipe == "affine_q8_g32":
-        return True
-    if recipe == "affine_q4_q8_down8_g32":
-        if layer_idx in (0, 1, 26, 27):
-            return True
-        return proj in ("attn.qkv", "attn.o", "mlp.down")
-    if recipe == "affine_q4_q8_g32":
-        if layer_idx in (0, 27):
-            return True
-        return proj in ("attn.qkv", "attn.o")
-    if recipe == "affine_q4_all_g32":
-        return layer_idx in (0, 27)
-    raise ValueError(f"Unknown recipe: {recipe}")
 
 
 def align_up(n: int, align: int) -> int:
     return (n + align - 1) // align * align
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def quant_int8_g32(w: torch.Tensor) -> tuple[bytes, bytes, list[int]]:
-    assert w.ndim == 2 and w.shape[1] % GROUP_SIZE == 0, f"bad shape {w.shape}"
-    N, K = w.shape
-    wf = w.float().reshape(N, K // GROUP_SIZE, GROUP_SIZE)
-    scale = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-7).to(torch.float16)
-    q = torch.round(wf / scale.float()).clamp(-127, 127).to(torch.int8).reshape(N, K).contiguous()
-    s = scale.squeeze(-1).contiguous()
-    return q.numpy().tobytes(), s.numpy().tobytes(), [N, K]
-
-
-def quant_uint4_g32(w: torch.Tensor) -> tuple[bytes, bytes, list[int]]:
-    assert w.ndim == 2 and w.shape[1] % GROUP_SIZE == 0, f"bad shape {w.shape}"
-    N, K = w.shape
-    wf = w.float().reshape(N, K // GROUP_SIZE, GROUP_SIZE)
-    w_min = wf.amin(dim=-1, keepdim=True).to(torch.float16)
-    w_max = wf.amax(dim=-1, keepdim=True).to(torch.float16)
-    scale = ((w_max.float() - w_min.float()) / 15.0).clamp(min=1e-7).to(torch.float16)
-    q = torch.round((wf - w_min.float()) / scale.float()).clamp(0, 15).to(torch.uint8).reshape(N, K)
-    packed = (q[:, 0::2] | (q[:, 1::2] << 4)).contiguous()
-    sm = torch.cat([scale, w_min], dim=-1).contiguous()  # [N, K/32, 2] fp16 (half2)
-    return packed.numpy().tobytes(), sm.numpy().tobytes(), [N, K]
-
-
-def quant_int8_row(w: torch.Tensor) -> tuple[bytes, bytes, list[int]]:
-    V, H = w.shape
-    wf = w.float()
-    scale = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-6).to(torch.float16)
-    q = torch.round(wf / scale.float()).clamp(-127, 127).to(torch.int8).contiguous()
-    s = scale.squeeze(-1).contiguous()
-    return q.numpy().tobytes(), s.numpy().tobytes(), [V, H]
 
 
 class BinaryPacker:
@@ -216,28 +168,37 @@ class BinaryPacker:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", default="models/bidirlm-omni-2.5b-embedding")
-    ap.add_argument("--recipe", choices=("affine_q8_g32", "affine_q4_q8_down8_g32", "affine_q4_q8_g32", "affine_q4_all_g32"), default="affine_q8_g32")
+    ap.add_argument("--recipe", choices=RECIPES, default="affine_q8_g32")
+    ap.add_argument(
+        "--fp16-towers",
+        action="store_true",
+        help="Keep Vision & Audio linear towers in FP16 instead of default int8_g32 (~+603 MiB).",
+    )
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
+    quant_towers_int8 = not args.fp16_towers
     t0 = time.perf_counter()
     model_dir = ROOT / args.model_dir
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     st_path = model_dir / "model.safetensors"
 
     if args.out:
-        out_path = ROOT / args.out
+        out_path = Path(args.out) if Path(args.out).is_absolute() else (ROOT / args.out)
     else:
-        suffix = {
-            "affine_q8_g32": "q8",
-            "affine_q4_q8_down8_g32": "q4_compact",
-            "affine_q4_q8_g32": "q4q8",
-            "affine_q4_all_g32": "q4_ultra",
-        }[args.recipe]
+        suffix = RECIPE_SUFFIX[args.recipe]
         out_path = ROOT / f"exports/metal/bidirlm_omni_2.5b_{suffix}.bidirmetal"
 
     packer = BinaryPacker()
     counts = {"int8_g32": 0, "uint4_g32": 0, "int8_row": 0, "fp16": 0, "fp32": 0}
+
+    def add_tower_linear(name: str, t: torch.Tensor) -> None:
+        if quant_towers_int8:
+            packer.add_int8_g32(name, t)
+            counts["int8_g32"] += 1
+        else:
+            packer.add_fp16(name, t)
+            counts["fp16"] += 1
 
     with safe_open(str(st_path), framework="pt", device="cpu") as sf:
         def get(k: str) -> torch.Tensor:
@@ -257,7 +218,6 @@ def main() -> None:
             packer.add_fp32(f"L{i}.attn.k_norm", get(f"{p}.self_attn.k_norm.weight"))
             counts["fp32"] += 4
 
-            # Fused QKV [4096, 2048]
             qkv = torch.cat(
                 [
                     get(f"{p}.self_attn.q_proj.weight"),
@@ -280,7 +240,8 @@ def main() -> None:
         packer.add_fp32("F.norm", get("language_model.norm.weight"))
         counts["fp32"] += 1
 
-        # 3. 24-block Qwen3-VL Vision Tower + 2 active DeepStack mergers (blocks 8 & 16; skip dead merger 2!)
+        # 3. 24-block Qwen3-VL Vision Tower + 2 active DeepStack mergers (skip dead merger 2)
+        # Keep Conv3d patch_embed in FP16 (~3 MiB) to match M0 gate bit-for-bit.
         pe_w = get("visual.patch_embed.proj.weight").reshape(1024, 1536)
         packer.add_fp16("V.patch_embed.w", pe_w)
         packer.add_fp32("V.patch_embed.b", get("visual.patch_embed.proj.bias"))
@@ -293,27 +254,25 @@ def main() -> None:
             vp = f"visual.blocks.{j}"
             packer.add_fp32(f"V.B{j}.norm1.w", get(f"{vp}.norm1.weight"))
             packer.add_fp32(f"V.B{j}.norm1.b", get(f"{vp}.norm1.bias"))
-            packer.add_fp16(f"V.B{j}.qkv.w", get(f"{vp}.attn.qkv.weight"))
+            add_tower_linear(f"V.B{j}.qkv.w", get(f"{vp}.attn.qkv.weight"))
             packer.add_fp32(f"V.B{j}.qkv.b", get(f"{vp}.attn.qkv.bias"))
-            packer.add_fp16(f"V.B{j}.proj.w", get(f"{vp}.attn.proj.weight"))
+            add_tower_linear(f"V.B{j}.proj.w", get(f"{vp}.attn.proj.weight"))
             packer.add_fp32(f"V.B{j}.proj.b", get(f"{vp}.attn.proj.bias"))
             packer.add_fp32(f"V.B{j}.norm2.w", get(f"{vp}.norm2.weight"))
             packer.add_fp32(f"V.B{j}.norm2.b", get(f"{vp}.norm2.bias"))
-            packer.add_fp16(f"V.B{j}.fc1.w", get(f"{vp}.mlp.linear_fc1.weight"))
+            add_tower_linear(f"V.B{j}.fc1.w", get(f"{vp}.mlp.linear_fc1.weight"))
             packer.add_fp32(f"V.B{j}.fc1.b", get(f"{vp}.mlp.linear_fc1.bias"))
-            packer.add_fp16(f"V.B{j}.fc2.w", get(f"{vp}.mlp.linear_fc2.weight"))
+            add_tower_linear(f"V.B{j}.fc2.w", get(f"{vp}.mlp.linear_fc2.weight"))
             packer.add_fp32(f"V.B{j}.fc2.b", get(f"{vp}.mlp.linear_fc2.bias"))
-            counts["fp16"] += 4
             counts["fp32"] += 8
 
         # Main vision merger
         packer.add_fp32("V.merger.norm.w", get("visual.merger.norm.weight"))
         packer.add_fp32("V.merger.norm.b", get("visual.merger.norm.bias"))
-        packer.add_fp16("V.merger.fc1.w", get("visual.merger.linear_fc1.weight"))
+        add_tower_linear("V.merger.fc1.w", get("visual.merger.linear_fc1.weight"))
         packer.add_fp32("V.merger.fc1.b", get("visual.merger.linear_fc1.bias"))
-        packer.add_fp16("V.merger.fc2.w", get("visual.merger.linear_fc2.weight"))
+        add_tower_linear("V.merger.fc2.w", get("visual.merger.linear_fc2.weight"))
         packer.add_fp32("V.merger.fc2.b", get("visual.merger.linear_fc2.bias"))
-        counts["fp16"] += 2
         counts["fp32"] += 4
 
         # Active DeepStack mergers (0 -> ViT block 8 -> Text layer 0; 1 -> ViT block 16 -> Text layer 1)
@@ -322,29 +281,27 @@ def main() -> None:
             dp = f"visual.deepstack_merger_list.{d}"
             packer.add_fp32(f"V.ds{d}.norm.w", get(f"{dp}.norm.weight"))
             packer.add_fp32(f"V.ds{d}.norm.b", get(f"{dp}.norm.bias"))
-            packer.add_fp16(f"V.ds{d}.fc1.w", get(f"{dp}.linear_fc1.weight"))
+            add_tower_linear(f"V.ds{d}.fc1.w", get(f"{dp}.linear_fc1.weight"))
             packer.add_fp32(f"V.ds{d}.fc1.b", get(f"{dp}.linear_fc1.bias"))
-            packer.add_fp16(f"V.ds{d}.fc2.w", get(f"{dp}.linear_fc2.weight"))
+            add_tower_linear(f"V.ds{d}.fc2.w", get(f"{dp}.linear_fc2.weight"))
             packer.add_fp32(f"V.ds{d}.fc2.b", get(f"{dp}.linear_fc2.bias"))
-            counts["fp16"] += 2
             counts["fp32"] += 4
 
-        # 4. Audio Tower (3x Conv2d + conv_out + 24 windowed Transformer layers + ln_post + proj1/proj2)
+        # 4. Audio Tower (3x Conv2d kept in FP16 ~8.3 MiB + Linear layers in int8_g32 or FP16)
         c1w = get("audio_tower.conv2d1.weight").reshape(480, 9)
         packer.add_fp16("A.conv1.w", c1w)
         packer.add_fp32("A.conv1.b", get("audio_tower.conv2d1.bias"))
-        # Permute conv2/conv3 from [out_c, in_c, kh, kw] -> [out_c, kh, kw, in_c] -> [480, 4320] for NHWC im2col!
         c2w = get("audio_tower.conv2d2.weight").permute(0, 2, 3, 1).contiguous().reshape(480, 4320)
         packer.add_fp16("A.conv2.w", c2w)
         packer.add_fp32("A.conv2.b", get("audio_tower.conv2d2.bias"))
         c3w = get("audio_tower.conv2d3.weight").permute(0, 2, 3, 1).contiguous().reshape(480, 4320)
         packer.add_fp16("A.conv3.w", c3w)
         packer.add_fp32("A.conv3.b", get("audio_tower.conv2d3.bias"))
-        # Permute conv_out [1024, c=480, f=16] -> [1024, f=16, c=480] -> [1024, 7680] for coalesced NHWC gather!
-        cout_w = get("audio_tower.conv_out.weight").reshape(1024, 480, 16).permute(0, 2, 1).contiguous().reshape(1024, 7680)
-        packer.add_fp16("A.conv_out.w", cout_w)
-        counts["fp16"] += 4
+        counts["fp16"] += 3
         counts["fp32"] += 3
+
+        cout_w = get("audio_tower.conv_out.weight").reshape(1024, 480, 16).permute(0, 2, 1).contiguous().reshape(1024, 7680)
+        add_tower_linear("A.conv_out.w", cout_w)
 
         aud_layers = int(cfg["audio_config"]["encoder_layers"])
         for j in range(aud_layers):
@@ -367,26 +324,24 @@ def main() -> None:
                 ],
                 dim=0,
             )
-            packer.add_fp16(f"A.L{j}.qkv.w", aqkv_w)
+            add_tower_linear(f"A.L{j}.qkv.w", aqkv_w)
             packer.add_fp32(f"A.L{j}.qkv.b", aqkv_b)
-            packer.add_fp16(f"A.L{j}.out.w", get(f"{ap_pfx}.self_attn.out_proj.weight"))
+            add_tower_linear(f"A.L{j}.out.w", get(f"{ap_pfx}.self_attn.out_proj.weight"))
             packer.add_fp32(f"A.L{j}.out.b", get(f"{ap_pfx}.self_attn.out_proj.bias"))
             packer.add_fp32(f"A.L{j}.norm2.w", get(f"{ap_pfx}.final_layer_norm.weight"))
             packer.add_fp32(f"A.L{j}.norm2.b", get(f"{ap_pfx}.final_layer_norm.bias"))
-            packer.add_fp16(f"A.L{j}.fc1.w", get(f"{ap_pfx}.fc1.weight"))
+            add_tower_linear(f"A.L{j}.fc1.w", get(f"{ap_pfx}.fc1.weight"))
             packer.add_fp32(f"A.L{j}.fc1.b", get(f"{ap_pfx}.fc1.bias"))
-            packer.add_fp16(f"A.L{j}.fc2.w", get(f"{ap_pfx}.fc2.weight"))
+            add_tower_linear(f"A.L{j}.fc2.w", get(f"{ap_pfx}.fc2.weight"))
             packer.add_fp32(f"A.L{j}.fc2.b", get(f"{ap_pfx}.fc2.bias"))
-            counts["fp16"] += 4
             counts["fp32"] += 8
 
         packer.add_fp32("A.ln_post.w", get("audio_tower.ln_post.weight"))
         packer.add_fp32("A.ln_post.b", get("audio_tower.ln_post.bias"))
-        packer.add_fp16("A.proj1.w", get("audio_tower.proj1.weight"))
+        add_tower_linear("A.proj1.w", get("audio_tower.proj1.weight"))
         packer.add_fp32("A.proj1.b", get("audio_tower.proj1.bias"))
-        packer.add_fp16("A.proj2.w", get("audio_tower.proj2.weight"))
+        add_tower_linear("A.proj2.w", get("audio_tower.proj2.weight"))
         packer.add_fp32("A.proj2.b", get("audio_tower.proj2.bias"))
-        counts["fp16"] += 2
         counts["fp32"] += 4
 
     tc = cfg["text_config"]
@@ -397,6 +352,7 @@ def main() -> None:
         "source_repo": UPSTREAM_REPO,
         "source_revision": UPSTREAM_REVISION,
         "recipe": args.recipe,
+        "tower_quant": "int8_g32" if quant_towers_int8 else "fp16",
         "group_size": GROUP_SIZE,
         "text_config": {
             "hidden_size": int(tc["hidden_size"]),
@@ -456,8 +412,8 @@ def main() -> None:
     digest = sha256_file(out_path)
     elapsed = time.perf_counter() - t0
     print(
-        f"Packed {out_path} ({total_bytes / (1024**3):.3f} GiB, {len(packer.entries)} tensors, "
-        f"counts={counts}) in {elapsed:.2f}s"
+        f"Packed {out_path} ({total_bytes / (1024**3):.3f} GiB, tower_quant={meta['tower_quant']}, "
+        f"{len(packer.entries)} tensors, counts={counts}) in {elapsed:.2f}s"
     )
     print(f"SHA256: {digest}")
 

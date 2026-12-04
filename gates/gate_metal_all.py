@@ -2,9 +2,9 @@
 
 Invokes `bidirlm-cli gate` on the specified `.bidirmetal` archive (Standard `q8` or Compact `q4_compact`)
 and verifies:
-  - M-G1: Dynamic Vision Tower + DeepStack (taps 0 & 1) across all 7 images vs PyTorch BF16 oracle
-  - M-G2: Audio Tower (3x Conv2d + 24 windowed layers + Whisper mel) across all 6 WAVs (16 kHz + 44.1 kHz resampled)
-  - M-G3: End-to-end 2048-d embeddings across all 29 items (17 dev + 12 heldout) + cross-modal similarity matrices
+  - M-G1: Dynamic Vision Tower + DeepStack (taps 0 & 1) across all 7 images vs authoritative PyTorch FP32 oracle
+  - M-G2: Audio Tower (3x Conv2d + 24 bidirectional layers + Whisper mel) across all 6 WAVs vs authoritative PyTorch FP32 oracle
+  - M-G3: End-to-end 2048-d embeddings across all 29 items (18 dev + 11 heldout) + cross-modal similarity matrices
   - M-G4: Repeat bit-equality, packed variable-length multimodal batch parity, and lazy 0-B tower scratch budget
 """
 
@@ -18,26 +18,10 @@ from typing import Any
 
 import numpy as np
 
+from bidirlm_metal.quant import cosine_1d, row_cosines
+
 ROOT = Path(__file__).resolve().parents[1]
 FIX_DIR = ROOT / "work" / "fixtures"
-
-
-def cosine_1d(a: np.ndarray, b: np.ndarray) -> float:
-    af = a.astype(np.float64).ravel()
-    bf = b.astype(np.float64).ravel()
-    denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
-    return float(np.dot(af, bf) / denom) if denom > 0 else 0.0
-
-
-def row_cosines(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
-    """Return (overall_flat_cosine, worst_row_cosine)."""
-    flat = cosine_1d(a, b)
-    a2 = a.astype(np.float64).reshape(-1, a.shape[-1])
-    b2 = b.astype(np.float64).reshape(-1, b.shape[-1])
-    dots = np.sum(a2 * b2, axis=-1)
-    norms = np.linalg.norm(a2, axis=-1) * np.linalg.norm(b2, axis=-1) + 1e-12
-    rc = dots / norms
-    return flat, float(np.min(rc))
 
 
 def read_bin_tensor(bin_bytes: bytes, entry: dict[str, Any]) -> np.ndarray:
@@ -157,7 +141,7 @@ def main() -> None:
                 "emb_cos": round(c_flat, 6),
                 "worst_row_cos": round(c_row, 6),
             }
-        a_pass = worst_16k >= 0.998 and worst_resampled >= 0.985
+        a_pass = worst_16k >= 0.9985 and worst_16k_row >= 0.985 and worst_resampled >= 0.988
         audio_gate = {
             "pass": a_pass,
             "worst_16k_cos": round(worst_16k, 6),

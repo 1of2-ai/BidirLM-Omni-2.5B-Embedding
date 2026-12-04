@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import time
-import wave
 from pathlib import Path
 from typing import Any
 
@@ -22,26 +21,11 @@ from PIL import Image
 from sentence_transformers import SentenceTransformer
 from transformers import AutoProcessor
 
+from bidirlm_metal.quant import cosine_1d as cosine, load_wav_float32
+
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "models" / "bidirlm-omni-2.5b-embedding"
 FIX_DIR = ROOT / "work" / "fixtures"
-
-
-def load_wav_float32(path: Path) -> tuple[np.ndarray, int]:
-    with wave.open(str(path), "rb") as wf:
-        sr = wf.getframerate()
-        n = wf.getnframes()
-        raw = wf.readframes(n)
-    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    return pcm, sr
-
-
-def cosine(a: np.ndarray, b: np.ndarray) -> float:
-    na = float(np.linalg.norm(a))
-    nb = float(np.linalg.norm(b))
-    if na == 0.0 or nb == 0.0:
-        return 0.0
-    return float(np.dot(a, b) / (na * nb))
 
 
 def main() -> None:
@@ -109,8 +93,10 @@ def main() -> None:
         print(f"  [vision FP32] {img_name}: {pil.width}x{pil.height} -> {thw} ({vis_np.shape[0]} tok, {len(ds_list)} DS taps)")
     model.visual.to(device=device, dtype=torch.bfloat16)
 
-    # 2. Record per-audio Whisper log-mel + audio tower outputs
+    # 2. Record per-audio Whisper log-mel + audio tower outputs in authoritative FP32
+    #    (BF16 audio_tower accumulates drift across 24 layers on multi-chunk clips: worst-row 0.969 vs FP32)
     audio_meta: dict[str, Any] = {}
+    audio_fp32 = model.audio_tower.to(device="cpu", dtype=torch.float32)
     for aud_name, ainfo in audios_map.items():
         wav, sr = load_wav_float32(ROOT / ainfo["path"])
         wav16 = librosa.resample(wav, orig_sr=sr, target_sr=16000) if sr != 16000 else wav
@@ -122,12 +108,11 @@ def main() -> None:
             return_attention_mask=True,
             return_tensors="pt",
         )
-        feats = fe_out["input_features"].to(device=device, dtype=torch.bfloat16)  # [1, 128, T]
-        fmask = fe_out["attention_mask"].to(device=device)
-        flen = fmask.sum(dim=1)
+        feats_fp32 = fe_out["input_features"][0].float()  # [128, T]
+        flen = fe_out["attention_mask"].sum(dim=1).cpu()
         with torch.no_grad():
-            aud_out = model.get_audio_features(feats, feature_attention_mask=fmask)
-        aud_np = aud_out.float().cpu().numpy()
+            aud_out = audio_fp32(feats_fp32[:, : int(flen[0])], feature_lens=flen).last_hidden_state
+        aud_np = aud_out.float().numpy()
         npz_arrays[f"aud_mel__{aud_name}"] = fe_out["input_features"][0].float().numpy()  # [128, T]
         npz_arrays[f"aud_emb__{aud_name}"] = aud_np
         audio_meta[aud_name] = {
@@ -137,8 +122,10 @@ def main() -> None:
             "mel_frames": int(fe_out["input_features"].shape[-1]),
             "num_tokens": int(aud_np.shape[0]),
             "emb_norm_mean": float(np.linalg.norm(aud_np, axis=-1).mean()),
+            "oracle_dtype": "float32",
         }
-        print(f"  [audio]  {aud_name}: sr={sr}, mel_frames={fe_out['input_features'].shape[-1]} -> {aud_np.shape[0]} tok")
+        print(f"  [audio FP32] {aud_name}: sr={sr}, mel_frames={fe_out['input_features'].shape[-1]} -> {aud_np.shape[0]} tok")
+    model.audio_tower.to(device=device, dtype=torch.bfloat16)
 
     # 3. Record end-to-end 2048-d embeddings + exact input_ids & position_ids for every item
     emb_by_id: dict[str, np.ndarray] = {}

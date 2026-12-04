@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import json
 import time
-import wave
 from pathlib import Path
 from typing import Any
 
@@ -24,75 +23,24 @@ import torch
 from PIL import Image
 from sentence_transformers import SentenceTransformer
 
+from bidirlm_metal.quant import (
+    GROUP_SIZE,
+    RECIPES,
+    cosine_1d as cosine,
+    load_wav_float32,
+    qdq_int8_g32,
+    qdq_int8_row,
+    qdq_uint4_g32,
+    use_int8_for_proj,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "models" / "bidirlm-omni-2.5b-embedding"
 FIX_DIR = ROOT / "work" / "fixtures"
-GROUP_SIZE = 32
-
-
-def load_wav_float32(path: Path) -> tuple[np.ndarray, int]:
-    with wave.open(str(path), "rb") as wf:
-        sr = wf.getframerate()
-        n = wf.getnframes()
-        raw = wf.readframes(n)
-    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    return pcm, sr
-
-
-def cosine(a: np.ndarray, b: np.ndarray) -> float:
-    af = a.astype(np.float64).ravel()
-    bf = b.astype(np.float64).ravel()
-    return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
-
-
-def qdq_int8_g32(w: torch.Tensor) -> torch.Tensor:
-    orig_shape = w.shape
-    orig_dtype = w.dtype
-    wf = w.float().reshape(-1, GROUP_SIZE)
-    scale = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-7).to(torch.float16)
-    q = torch.round(wf / scale.float()).clamp(-127, 127).to(torch.int8)
-    return (q.to(torch.float16) * scale).reshape(orig_shape).to(orig_dtype)
-
-
-def qdq_uint4_g32(w: torch.Tensor) -> torch.Tensor:
-    orig_shape = w.shape
-    orig_dtype = w.dtype
-    wf = w.float().reshape(-1, GROUP_SIZE)
-    w_min = wf.amin(dim=-1, keepdim=True).to(torch.float16)
-    w_max = wf.amax(dim=-1, keepdim=True).to(torch.float16)
-    scale = ((w_max.float() - w_min.float()) / 15.0).clamp(min=1e-7).to(torch.float16)
-    q = torch.round((wf - w_min.float()) / scale.float()).clamp(0, 15).to(torch.uint8)
-    return (q.to(torch.float16) * scale + w_min).reshape(orig_shape).to(orig_dtype)
-
-
-def qdq_int8_row(w: torch.Tensor) -> torch.Tensor:
-    orig_dtype = w.dtype
-    wf = w.float()
-    scale = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-6).to(torch.float16)
-    q = torch.round(wf / scale.float()).clamp(-127, 127).to(torch.int8)
-    return (q.to(torch.float16) * scale).to(orig_dtype)
 
 
 def classify_backbone_linear(layer_idx: int, proj: str, recipe: str) -> str:
-    if recipe == "affine_q8_g32":
-        return "int8_g32"
-    if recipe == "affine_q4_q8_down8_g32":
-        if layer_idx in (0, 1, 26, 27):
-            return "int8_g32"
-        if proj in ("q_proj", "k_proj", "v_proj", "o_proj", "down_proj"):
-            return "int8_g32"
-        return "uint4_g32"
-    if recipe == "affine_q4_q8_g32":
-        if layer_idx in (0, 27):
-            return "int8_g32"
-        if proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
-            return "int8_g32"
-        return "uint4_g32"
-    if recipe == "affine_q4_all_g32":
-        if layer_idx in (0, 27):
-            return "int8_g32"
-        return "uint4_g32"
-    raise ValueError(f"Unknown recipe: {recipe}")
+    return "int8_g32" if use_int8_for_proj(recipe, layer_idx, proj) else "uint4_g32"
 
 
 @torch.no_grad()
@@ -291,8 +239,8 @@ def evaluate_recipe(recipe: str, quant_towers_int8: bool, device: str) -> dict[s
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--recipe", choices=("affine_q8_g32", "affine_q4_q8_down8_g32", "affine_q4_q8_g32", "affine_q4_all_g32"), required=True)
-    ap.add_argument("--quant-towers-int8", action="store_true")
+    ap.add_argument("--recipe", choices=RECIPES, required=True)
+    ap.add_argument("--quant-towers-int8", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--device", default="mps")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()

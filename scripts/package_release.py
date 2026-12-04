@@ -1,24 +1,27 @@
 """Assemble final macOS shipping bundles under `exports/release/`:
-  1. `BidirLM-Omni-2.5B-Metal/`         — Primary Standard Metal 4 / MPP bundle (macOS 26.2+,
-     `affine_q8_g32`, ~1.40 GiB active text backbone, ~2.99 GiB single-file zero-copy `mmap`
-     `.bidirmetal` + verbatim tokenizer & configs + verification receipts + SHA256SUMS).
-  2. `BidirLM-Omni-2.5B-Metal-Compact/` — Compact Metal 4 / MPP bundle (macOS 26.2+,
-     `affine_q4_q8_down8_g32`, ~1.15 GiB active text backbone, ~2.75 GiB `.bidirmetal`
-     + verbatim tokenizer & configs + verification receipts + SHA256SUMS).
+  1. `BidirLM-Omni-2.5B-Metal/`         — Primary Standard Metal 4 / MPP bundle (macOS 26.2+)
+  2. `BidirLM-Omni-2.5B-Metal-Compact/` — Compact Metal 4 / MPP bundle (macOS 26.2+)
+
+Reads the packed `.bidirmetal` manifest dynamically so `NOTICE` and `bundle_manifest.json`
+always accurately reflect the exact backbone recipe, tower quantization, and byte sizes.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
 from pathlib import Path
 
+from bidirlm_metal.quant import (
+    UPSTREAM_REPO,
+    UPSTREAM_REVISION,
+    read_bidirmetal_manifest,
+    sha256_file,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
-UPSTREAM_REPO = "BidirLM/BidirLM-Omni-2.5B-Embedding"
-UPSTREAM_REVISION = "447a6e31be61b84443144afda21374339ce408e6"
 
 TOKENIZER_FILES = (
     "tokenizer.json",
@@ -38,14 +41,6 @@ CONFIG_FILES = (
     "sentence_bert_config.json",
     "config_sentence_transformers.json",
 )
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def link_or_copy(src: Path, dst: Path) -> None:
@@ -72,13 +67,56 @@ def write_sha256sums(bundle_dir: Path) -> int:
     return len(entries)
 
 
+def summarize_weights(weights_path: Path) -> tuple[str, str, str, dict[str, float]]:
+    meta = read_bidirmetal_manifest(weights_path)
+    recipe = str(meta["recipe"])
+    tower_quant = str(meta.get("tower_quant", "fp16"))
+    tensors = meta["tensors"]
+
+    bb_q8 = bb_q4 = 0
+    bb_bytes = emb_bytes = vis_bytes = aud_bytes = 0
+    for name, e in tensors.items():
+        total_t = int(e["bytes"]) + int(e.get("scales_bytes", 0))
+        if name.startswith("L") or name == "F.norm":
+            bb_bytes += total_t
+            if e["dtype"] == "int8_g32":
+                bb_q8 += 1
+            elif e["dtype"] == "uint4_g32":
+                bb_q4 += 1
+        elif name.startswith("E."):
+            emb_bytes += total_t
+        elif name.startswith("V."):
+            vis_bytes += total_t
+        elif name.startswith("A."):
+            aud_bytes += total_t
+
+    gib = 1024**3
+    sizes_gib = {
+        "total_gib": round(weights_path.stat().st_size / gib, 3),
+        "active_backbone_gib": round(bb_bytes / gib, 3),
+        "embed_gib": round(emb_bytes / gib, 3),
+        "vision_gib": round(vis_bytes / gib, 3),
+        "audio_gib": round(aud_bytes / gib, 3),
+    }
+    tower_label = (
+        "int8_g32 vision & audio linear towers (FP16 conv stems)"
+        if tower_quant == "int8_g32"
+        else "FP16 vision & audio towers"
+    )
+    desc = (
+        f"{recipe} ({bb_q8}x int8_g32, {bb_q4}x uint4_g32 backbone linears, per-row int8 embeddings, "
+        f"{tower_label}; {sizes_gib['active_backbone_gib']:.3f} GiB active backbone, "
+        f"{sizes_gib['total_gib']:.3f} GiB total)"
+    )
+    return recipe, tower_quant, desc, sizes_gib
+
+
 def package_bundle(model_dir: Path, compact: bool, out_dir: Path | None = None) -> Path:
     base = out_dir or (ROOT / "exports/release")
     if compact:
         weights_src = ROOT / "exports/metal/bidirlm_omni_2.5b_q4_compact.bidirmetal"
         rel = base / "BidirLM-Omni-2.5B-Metal-Compact"
         bundle_name = "BidirLM-Omni-2.5B-Metal-Compact"
-        recipe = "affine_q4_q8_down8_g32"
         receipt_files = (
             "receipts/gate_m0_q4_compact.json",
             "receipts/gate_metal_vision_g1.json",
@@ -86,16 +124,10 @@ def package_bundle(model_dir: Path, compact: bool, out_dir: Path | None = None) 
             "receipts/gate_metal_compact_all.json",
             "receipts/bench_metal_compact.json",
         )
-        quant_desc = (
-            "affine_q4_q8_down8_g32 (92x int8_g32 boundary layers 0/1/26/27 + all attn + all mlp.down, "
-            "48x uint4_g32 interior mlp.gate/up, per-row int8 embeddings, FP16 vision & audio towers; "
-            "~1.15 GiB active text backbone)"
-        )
     else:
         weights_src = ROOT / "exports/metal/bidirlm_omni_2.5b_q8.bidirmetal"
         rel = base / "BidirLM-Omni-2.5B-Metal"
         bundle_name = "BidirLM-Omni-2.5B-Metal"
-        recipe = "affine_q8_g32"
         receipt_files = (
             "receipts/gate_m0_q8.json",
             "receipts/gate_metal_vision_g1.json",
@@ -103,13 +135,11 @@ def package_bundle(model_dir: Path, compact: bool, out_dir: Path | None = None) 
             "receipts/gate_metal_all.json",
             "receipts/bench_metal.json",
         )
-        quant_desc = (
-            "affine_q8_g32 (140x int8_g32 across all 28 backbone layers, per-row int8 embeddings, "
-            "FP16 vision & audio towers; ~1.40 GiB active text backbone, near-lossless cosine parity)"
-        )
 
     if not weights_src.exists():
         raise FileNotFoundError(f"Missing weights file: {weights_src}")
+
+    recipe, tower_quant, quant_desc, sizes_gib = summarize_weights(weights_src)
 
     if rel.exists():
         shutil.rmtree(rel)
@@ -145,7 +175,7 @@ def package_bundle(model_dir: Path, compact: bool, out_dir: Path | None = None) 
     if (ROOT / "LICENSE").exists():
         shutil.copy2(ROOT / "LICENSE", rel / "LICENSE")
     notice = (
-        f"{bundle_name} (Metal 4 / MPP, {recipe})\n"
+        f"{bundle_name} (Metal 4 / MPP, {recipe}, towers={tower_quant})\n"
         f"Licensed under the Apache License, Version 2.0.\n\n"
         f"Converted from {UPSTREAM_REPO} (revision {UPSTREAM_REVISION}, Apache-2.0).\n"
         f"Weights in {weights_src.name} are packed into a 16 KB page-aligned zero-copy BIDIRM01 archive\n"
@@ -164,14 +194,16 @@ def package_bundle(model_dir: Path, compact: bool, out_dir: Path | None = None) 
         "min_os": "macOS 26.2",
         "backend": "BidirLMMetal (Swift 6.4 + Metal 4.0 / MPP)",
         "recipe": recipe,
+        "tower_quant": tower_quant,
         "weights_file": weights_src.name,
         "weights_bytes": weights_src.stat().st_size,
+        "sizes_gib": sizes_gib,
         "quantization_summary": quant_desc,
     }
     (rel / "bundle_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     n_files = write_sha256sums(rel)
-    print(f"Assembled {rel} ({weights_src.stat().st_size / (1024**3):.3f} GiB weights, {n_files} hashed files)")
+    print(f"Assembled {rel} ({sizes_gib['total_gib']:.3f} GiB weights, towers={tower_quant}, {n_files} hashed files)")
     return rel
 
 
