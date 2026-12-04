@@ -3,11 +3,11 @@
   "profile": "Apple M4 Max [tier=dynamic_caching, scale=max, ws=107.5GiB, qmm=MPP-tiled, qmvMaxM=4, batchQmvMaxM=8, initMaxSeq=2048]",
   "recipe": "affine_q4_q8_down8_g32",
   "tower_quant": "int8_g32",
-  "mmap_ms": 6.89,
-  "tokenizer_ms": 49.74,
-  "pipeline_ms": 2.87,
-  "init_ms": 92.11,
-  "wall_total_s": 2.54,
+  "mmap_ms": 2.87,
+  "tokenizer_ms": 56.27,
+  "pipeline_ms": 4.27,
+  "init_ms": 104.19,
+  "wall_total_s": 4.22,
   "memory_bytes": {
     "initial_audio_scratch": 0,
     "initial_vision_scratch": 0,
@@ -20,351 +20,351 @@
   "gate_m_g3_dev": {
     "pass": true,
     "count": 18,
-    "mean_cos": 0.993823,
-    "min_cos": 0.988853,
+    "mean_cos": 0.993815,
+    "min_cos": 0.988831,
     "min_item": "aud_short_0p5s",
     "items": [
       {
         "id": "text_red",
         "modality": "text",
         "seq_len": 12,
-        "cosine_vs_bf16": 0.995977,
-        "norm_rel_err": 0.003165,
+        "cosine_vs_bf16": 0.995981,
+        "norm_rel_err": 0.002968,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 27.19
+        "backbone_ms": 27.24
       },
       {
         "id": "text_blue",
         "modality": "text",
         "seq_len": 12,
-        "cosine_vs_bf16": 0.995603,
-        "norm_rel_err": 0.00254,
+        "cosine_vs_bf16": 0.995633,
+        "norm_rel_err": 0.002084,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 13.31
+        "backbone_ms": 13.6
       },
       {
         "id": "text_bass",
         "modality": "text",
         "seq_len": 10,
-        "cosine_vs_bf16": 0.994773,
-        "norm_rel_err": 0.008639,
+        "cosine_vs_bf16": 0.994766,
+        "norm_rel_err": 0.008824,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 13.48
+        "backbone_ms": 13.57
       },
       {
         "id": "text_high",
         "modality": "text",
         "seq_len": 11,
-        "cosine_vs_bf16": 0.994906,
-        "norm_rel_err": 0.002725,
+        "cosine_vs_bf16": 0.99488,
+        "norm_rel_err": 0.002503,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 13.42
+        "backbone_ms": 13.64
       },
       {
         "id": "text_prompted",
         "modality": "text",
         "seq_len": 28,
-        "cosine_vs_bf16": 0.997014,
-        "norm_rel_err": 0.005212,
+        "cosine_vs_bf16": 0.997,
+        "norm_rel_err": 0.005183,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 18.24
+        "backbone_ms": 18.66
       },
       {
         "id": "text_short_edge",
         "modality": "text",
         "seq_len": 6,
-        "cosine_vs_bf16": 0.993195,
-        "norm_rel_err": 0.006684,
+        "cosine_vs_bf16": 0.993126,
+        "norm_rel_err": 0.006883,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 9.44
+        "backbone_ms": 9.46
       },
       {
         "id": "text_multilingual",
         "modality": "text",
         "seq_len": 38,
-        "cosine_vs_bf16": 0.993845,
-        "norm_rel_err": 0.000475,
+        "cosine_vs_bf16": 0.993809,
+        "norm_rel_err": 0.000431,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 22.25
+        "backbone_ms": 22.39
       },
       {
         "id": "text_long_500",
         "modality": "text",
         "seq_len": 549,
-        "cosine_vs_bf16": 0.995486,
-        "norm_rel_err": 0.002583,
+        "cosine_vs_bf16": 0.995488,
+        "norm_rel_err": 0.002725,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 134.71
+        "backbone_ms": 133.84
       },
       {
         "id": "img_red_256",
         "modality": "image",
         "seq_len": 71,
-        "cosine_vs_bf16": 0.992749,
-        "norm_rel_err": 0.007913,
-        "vision_ms": 20.05,
+        "cosine_vs_bf16": 0.992769,
+        "norm_rel_err": 0.007989,
+        "vision_ms": 19.97,
         "audio_ms": 0,
-        "backbone_ms": 33.13
+        "backbone_ms": 33.03
       },
       {
         "id": "img_blue_256",
         "modality": "image",
         "seq_len": 71,
-        "cosine_vs_bf16": 0.994111,
-        "norm_rel_err": 0.007048,
-        "vision_ms": 20.08,
+        "cosine_vs_bf16": 0.994098,
+        "norm_rel_err": 0.007276,
+        "vision_ms": 20.0,
         "audio_ms": 0,
-        "backbone_ms": 33.1
+        "backbone_ms": 33.02
       },
       {
         "id": "img_landscape_640x360",
         "modality": "image",
         "seq_len": 227,
-        "cosine_vs_bf16": 0.993586,
-        "norm_rel_err": 0.004971,
-        "vision_ms": 56.52,
+        "cosine_vs_bf16": 0.993577,
+        "norm_rel_err": 0.004919,
+        "vision_ms": 55.33,
         "audio_ms": 0,
-        "backbone_ms": 64.75
+        "backbone_ms": 64.45
       },
       {
         "id": "img_highres_1280x736",
         "modality": "image",
         "seq_len": 927,
-        "cosine_vs_bf16": 0.992961,
-        "norm_rel_err": 0.003797,
-        "vision_ms": 308.19,
+        "cosine_vs_bf16": 0.992965,
+        "norm_rel_err": 0.00368,
+        "vision_ms": 289.16,
         "audio_ms": 0,
-        "backbone_ms": 219.49
+        "backbone_ms": 216.56
       },
       {
         "id": "aud_bass_80hz_2s",
         "modality": "audio",
         "seq_len": 32,
-        "cosine_vs_bf16": 0.992656,
-        "norm_rel_err": 0.002827,
+        "cosine_vs_bf16": 0.992651,
+        "norm_rel_err": 0.003008,
         "vision_ms": 0,
-        "audio_ms": 9.43,
-        "backbone_ms": 18.22
+        "audio_ms": 9.61,
+        "backbone_ms": 18.66
       },
       {
         "id": "aud_high_7500hz_2s",
         "modality": "audio",
         "seq_len": 32,
-        "cosine_vs_bf16": 0.994082,
-        "norm_rel_err": 0.00967,
+        "cosine_vs_bf16": 0.994101,
+        "norm_rel_err": 0.009638,
         "vision_ms": 0,
-        "audio_ms": 9.45,
-        "backbone_ms": 18.12
+        "audio_ms": 9.69,
+        "backbone_ms": 18.5
       },
       {
         "id": "aud_short_0p5s",
         "modality": "audio",
         "seq_len": 14,
-        "cosine_vs_bf16": 0.988853,
-        "norm_rel_err": 0.016542,
+        "cosine_vs_bf16": 0.988831,
+        "norm_rel_err": 0.016887,
         "vision_ms": 0,
-        "audio_ms": 6.84,
-        "backbone_ms": 13.48
+        "audio_ms": 7.18,
+        "backbone_ms": 13.95
       },
       {
         "id": "aud_multiwindow_5p2s",
         "modality": "audio",
         "seq_len": 72,
-        "cosine_vs_bf16": 0.990816,
-        "norm_rel_err": 0.002394,
+        "cosine_vs_bf16": 0.990821,
+        "norm_rel_err": 0.00257,
         "vision_ms": 0,
-        "audio_ms": 15.84,
-        "backbone_ms": 32.97
+        "audio_ms": 15.86,
+        "backbone_ms": 33.15
       },
       {
         "id": "mix_img_text",
         "modality": "mixed",
         "seq_len": 77,
-        "cosine_vs_bf16": 0.994623,
-        "norm_rel_err": 0.000701,
-        "vision_ms": 20.12,
+        "cosine_vs_bf16": 0.994595,
+        "norm_rel_err": 0.000825,
+        "vision_ms": 20.22,
         "audio_ms": 0,
-        "backbone_ms": 33.04
+        "backbone_ms": 32.99
       },
       {
         "id": "mix_aud_text",
         "modality": "mixed",
         "seq_len": 40,
-        "cosine_vs_bf16": 0.993585,
-        "norm_rel_err": 0.001226,
+        "cosine_vs_bf16": 0.993588,
+        "norm_rel_err": 0.001146,
         "vision_ms": 0,
-        "audio_ms": 9.4,
-        "backbone_ms": 22.28
+        "audio_ms": 9.84,
+        "backbone_ms": 23.22
       }
     ]
   },
   "gate_m_g3_heldout": {
     "pass": true,
     "count": 11,
-    "mean_cos_all": 0.993971,
-    "mean_cos_native16k": 0.994128,
-    "min_cos_native16k": 0.991501,
+    "mean_cos_all": 0.993967,
+    "mean_cos_native16k": 0.994125,
+    "min_cos_native16k": 0.991515,
     "min_item_all": "aud_long_9p5s",
     "items": [
       {
         "id": "text_ho_ui",
         "modality": "text",
         "seq_len": 18,
-        "cosine_vs_bf16": 0.995226,
-        "norm_rel_err": 0.002891,
+        "cosine_vs_bf16": 0.995228,
+        "norm_rel_err": 0.002916,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 15.26
+        "backbone_ms": 15.23
       },
       {
         "id": "text_ho_geometry",
         "modality": "text",
         "seq_len": 21,
-        "cosine_vs_bf16": 0.99515,
-        "norm_rel_err": 0.005564,
+        "cosine_vs_bf16": 0.995141,
+        "norm_rel_err": 0.005673,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 15.12
+        "backbone_ms": 15.25
       },
       {
         "id": "text_ho_chord",
         "modality": "text",
         "seq_len": 15,
-        "cosine_vs_bf16": 0.994824,
-        "norm_rel_err": 0.005733,
+        "cosine_vs_bf16": 0.994835,
+        "norm_rel_err": 0.005799,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 13.53
+        "backbone_ms": 13.79
       },
       {
         "id": "text_ho_chirp",
         "modality": "text",
         "seq_len": 17,
-        "cosine_vs_bf16": 0.994386,
-        "norm_rel_err": 0.005012,
+        "cosine_vs_bf16": 0.994375,
+        "norm_rel_err": 0.004778,
         "vision_ms": 0,
         "audio_ms": 0,
-        "backbone_ms": 15.21
+        "backbone_ms": 15.27
       },
       {
         "id": "img_portrait_360x640",
         "modality": "image",
         "seq_len": 227,
-        "cosine_vs_bf16": 0.995561,
-        "norm_rel_err": 0.003079,
-        "vision_ms": 56.76,
+        "cosine_vs_bf16": 0.995534,
+        "norm_rel_err": 0.003107,
+        "vision_ms": 55.49,
         "audio_ms": 0,
-        "backbone_ms": 64.79
+        "backbone_ms": 64.36
       },
       {
         "id": "img_square_448",
         "modality": "image",
         "seq_len": 203,
-        "cosine_vs_bf16": 0.99286,
-        "norm_rel_err": 0.000723,
-        "vision_ms": 53.67,
+        "cosine_vs_bf16": 0.992863,
+        "norm_rel_err": 0.000749,
+        "vision_ms": 52.96,
         "audio_ms": 0,
-        "backbone_ms": 64.52
+        "backbone_ms": 64.56
       },
       {
         "id": "img_small_100x100",
         "modality": "image",
         "seq_len": 71,
         "cosine_vs_bf16": 0.99326,
-        "norm_rel_err": 0.002604,
-        "vision_ms": 20.13,
+        "norm_rel_err": 0.002606,
+        "vision_ms": 20.03,
         "audio_ms": 0,
-        "backbone_ms": 32.96
+        "backbone_ms": 33.12
       },
       {
         "id": "aud_long_9p5s",
         "modality": "audio",
         "seq_len": 126,
-        "cosine_vs_bf16": 0.991501,
-        "norm_rel_err": 0.00927,
+        "cosine_vs_bf16": 0.991515,
+        "norm_rel_err": 0.009267,
         "vision_ms": 0,
-        "audio_ms": 17.72,
-        "backbone_ms": 35.66
+        "audio_ms": 17.79,
+        "backbone_ms": 35.69
       },
       {
         "id": "aud_resampled_44100hz_2s",
         "modality": "audio",
         "seq_len": 32,
-        "cosine_vs_bf16": 0.9924,
-        "norm_rel_err": 0.001927,
+        "cosine_vs_bf16": 0.992387,
+        "norm_rel_err": 0.002155,
         "vision_ms": 0,
-        "audio_ms": 9.38,
-        "backbone_ms": 18.14
+        "audio_ms": 9.76,
+        "backbone_ms": 18.31
       },
       {
         "id": "mix_multi_img_text",
         "modality": "mixed",
         "seq_len": 144,
-        "cosine_vs_bf16": 0.994428,
-        "norm_rel_err": 0.007093,
-        "vision_ms": 40.3,
+        "cosine_vs_bf16": 0.994425,
+        "norm_rel_err": 0.007074,
+        "vision_ms": 32.63,
         "audio_ms": 0,
-        "backbone_ms": 47.87
+        "backbone_ms": 47.84
       },
       {
         "id": "mix_trimodal",
         "modality": "mixed",
         "seq_len": 246,
-        "cosine_vs_bf16": 0.994082,
-        "norm_rel_err": 0.004457,
-        "vision_ms": 57.84,
-        "audio_ms": 22.24,
-        "backbone_ms": 64.99
+        "cosine_vs_bf16": 0.994071,
+        "norm_rel_err": 0.004565,
+        "vision_ms": 142.34,
+        "audio_ms": 23.69,
+        "backbone_ms": 219.86
       }
     ]
   },
   "cross_modal": {
     "text_image_top1_ok": true,
     "text_audio_top1_ok": true,
-    "max_ti_sim_drift": 0.013081,
-    "max_ta_sim_drift": 0.009761,
+    "max_ti_sim_drift": 0.013329,
+    "max_ta_sim_drift": 0.009942,
     "text_image_sim": {
       "text_red": {
-        "img_red_256": 0.678351,
-        "img_blue_256": 0.307492
+        "img_red_256": 0.678262,
+        "img_blue_256": 0.307694
       },
       "text_blue": {
-        "img_red_256": 0.407413,
-        "img_blue_256": 0.641274
+        "img_red_256": 0.407123,
+        "img_blue_256": 0.641498
       },
       "text_bass": {
-        "img_red_256": 0.145544,
-        "img_blue_256": 0.231363
+        "img_red_256": 0.145657,
+        "img_blue_256": 0.231374
       },
       "text_high": {
-        "img_red_256": 0.142014,
-        "img_blue_256": 0.18341
+        "img_red_256": 0.142233,
+        "img_blue_256": 0.183482
       }
     },
     "text_audio_sim": {
       "text_red": {
-        "aud_bass_80hz_2s": 0.00028,
-        "aud_high_7500hz_2s": 0.045368
+        "aud_bass_80hz_2s": 0.000288,
+        "aud_high_7500hz_2s": 0.04537
       },
       "text_blue": {
-        "aud_bass_80hz_2s": 0.049926,
-        "aud_high_7500hz_2s": 0.069701
+        "aud_bass_80hz_2s": 0.049882,
+        "aud_high_7500hz_2s": 0.069681
       },
       "text_bass": {
-        "aud_bass_80hz_2s": 0.541426,
-        "aud_high_7500hz_2s": 0.429223
+        "aud_bass_80hz_2s": 0.541309,
+        "aud_high_7500hz_2s": 0.429196
       },
       "text_high": {
-        "aud_bass_80hz_2s": 0.403038,
-        "aud_high_7500hz_2s": 0.524922
+        "aud_bass_80hz_2s": 0.403276,
+        "aud_high_7500hz_2s": 0.525103
       }
     }
   },
@@ -373,7 +373,7 @@
     "repeat_bit_equal": true,
     "packed_batch_min_cos": 0.999999,
     "packed_batch_cos_vs_single": {
-      "aud_bass_80hz_2s": 1.0,
+      "aud_bass_80hz_2s": 0.999999,
       "img_red_256": 1.0,
       "mix_img_text": 1.0,
       "mix_trimodal": 1.0,

@@ -1,5 +1,7 @@
+import AVFoundation
 import BidirLMHost
 import BidirLMMetal
+import CoreVideo
 import Foundation
 import Metal
 import XCTest
@@ -1130,5 +1132,202 @@ final class MetalKernelTests: XCTestCase {
             BidirLMMetalEmbedder.cosineSimilarity(tBlue.embedding, iBlue.embedding),
             BidirLMMetalEmbedder.cosineSimilarity(tBlue.embedding, iRed.embedding)
         )
+    }
+
+    // MARK: - Video Temporal Bicubic Pack, Batched Towers, Video E2E, and Swift 6 Async Concurrency
+
+    func testVideoTemporalBicubicPackGPUVsCPUBitExact() throws {
+        let dev = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let q = try XCTUnwrap(dev.makeCommandQueue())
+        let lib = try MetalPipelineLibrary(device: dev, warmUpBackbone: false)
+
+        // 3 odd frames (100x70) -> 2 temporal slices: slice 0 pairs (f0, f1), slice 1 duplicates f2
+        let srcW = 100, srcH = 70
+        let vGeom = try VideoGeometry.smartResize(numFrames: 3, width: srcW, height: srcH)
+        XCTAssertEqual(vGeom.temporalSlices, 2)
+        let frames: [[UInt8]] = (0..<3).map { f in
+            (0..<(srcW * srcH * 3)).map { i in UInt8((i * (f + 3) + f * 41) & 0xFF) }
+        }
+        let cpuPatches = try VideoPreprocess.preprocessToPatches(
+            framesRGB: frames, inWidth: srcW, inHeight: srcH, geometry: vGeom
+        )
+
+        let hc = ImagePreprocess.precomputeCoeffs(inSize: srcW, outSize: vGeom.width)
+        let vc = ImagePreprocess.precomputeCoeffs(inSize: srcH, outSize: vGeom.height)
+        let horizB = try MetalPipelineLibrary.makeBufferChecked(device: dev, length: srcH * vGeom.width * 3, options: .storageModePrivate, label: "t.vhoriz")
+        let patchB = try MetalPipelineLibrary.makeBufferChecked(device: dev, length: vGeom.numPatches * 1536 * 2, options: .storageModeShared, label: "t.vpatches")
+        let hxB = dev.makeBuffer(bytes: hc.xmins.map { Int32($0) }, length: vGeom.width * 4, options: .storageModeShared)!
+        let hnB = dev.makeBuffer(bytes: hc.counts.map { Int32($0) }, length: vGeom.width * 4, options: .storageModeShared)!
+        let hfB = dev.makeBuffer(bytes: hc.coeffs, length: hc.coeffs.count * 4, options: .storageModeShared)!
+        let vxB = dev.makeBuffer(bytes: vc.xmins.map { Int32($0) }, length: vGeom.height * 4, options: .storageModeShared)!
+        let vnB = dev.makeBuffer(bytes: vc.counts.map { Int32($0) }, length: vGeom.height * 4, options: .storageModeShared)!
+        let vfB = dev.makeBuffer(bytes: vc.coeffs, length: vc.coeffs.count * 4, options: .storageModeShared)!
+        let rgbBufs = frames.map { dev.makeBuffer(bytes: $0, length: $0.count, options: .storageModeShared)! }
+
+        let cb = try XCTUnwrap(q.makeCommandBuffer())
+        let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+        let psoH = try lib.pso(.bicubicHorizPillow)
+        let psoV = try lib.pso(.bicubicVertPackPillow)
+
+        func runFrame(_ fIdx: Int, patchOffset: Int, temporalSlot: UInt32) {
+            var hp = BicubicPassParams(inSize: UInt32(srcW), outSize: UInt32(vGeom.width), otherDim: UInt32(srcH), ksize: UInt32(hc.ksize), patchW: UInt32(vGeom.patchW), patchH: UInt32(vGeom.patchH))
+            var vp = BicubicPassParams(inSize: UInt32(srcH), outSize: UInt32(vGeom.height), otherDim: UInt32(vGeom.width), ksize: UInt32(vc.ksize), patchW: UInt32(vGeom.patchW), patchH: UInt32(vGeom.patchH), patchOffset: UInt32(patchOffset), temporalSlot: temporalSlot)
+            enc.setComputePipelineState(psoH)
+            enc.setBuffer(rgbBufs[fIdx], offset: 0, index: 0)
+            enc.setBuffer(hxB, offset: 0, index: 1); enc.setBuffer(hnB, offset: 0, index: 2); enc.setBuffer(hfB, offset: 0, index: 3)
+            enc.setBuffer(horizB, offset: 0, index: 4)
+            enc.setBytes(&hp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
+            enc.dispatchThreads(MTLSize(width: vGeom.width, height: srcH, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+
+            enc.setComputePipelineState(psoV)
+            enc.setBuffer(horizB, offset: 0, index: 0)
+            enc.setBuffer(vxB, offset: 0, index: 1); enc.setBuffer(vnB, offset: 0, index: 2); enc.setBuffer(vfB, offset: 0, index: 3)
+            enc.setBuffer(patchB, offset: 0, index: 4)
+            enc.setBytes(&vp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
+            enc.dispatchThreads(MTLSize(width: vGeom.width, height: vGeom.height, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        }
+
+        // Slice 0: f0 -> t=0, f1 -> t=1; Slice 1: f2 -> both t=0 and t=1
+        runFrame(0, patchOffset: 0, temporalSlot: 0)
+        runFrame(1, patchOffset: 0, temporalSlot: 1)
+        runFrame(2, patchOffset: vGeom.patchesPerSlice, temporalSlot: 2)
+        enc.endEncoding()
+        _ = try MetalPipelineLibrary.commitAndWait(cb, stage: "testVideoTemporalBicubicPack")
+
+        let gotPtr = patchB.contents().bindMemory(to: Float16.self, capacity: cpuPatches.count)
+        var maxDiff: Float = 0
+        for i in 0..<cpuPatches.count {
+            maxDiff = max(maxDiff, abs(Float(gotPtr[i]) - Float(Float16(cpuPatches[i]))))
+        }
+        XCTAssertEqual(maxDiff, 0.0, "GPU video temporal bicubic+pack must be bit-exact vs CPU FP16 reference")
+    }
+
+    func testBatchedVisionAndAudioTowersMatchSingleItemParity() throws {
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: Self.q8WeightsURL.path))
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: Self.tokenizerURL.path))
+
+        let emb = try BidirLMMetalEmbedder(
+            bundleDir: Self.repoRoot, weightsURL: Self.q8WeightsURL, tokenizerURL: Self.tokenizerURL
+        )
+
+        // 4 distinct-size images batched through ONE Vision Tower pass
+        let imgDims: [(Int, Int, UInt8, UInt8, UInt8)] = [
+            (256, 256, 210, 40, 40),
+            (320, 240, 40, 200, 60),
+            (224, 224, 40, 60, 215),
+            (384, 256, 220, 180, 40),
+        ]
+        let imgInputs = imgDims.map { (w, h, r, g, b) -> BidirLMMetalEmbedder.ImageInput in
+            var rgb = [UInt8](repeating: 0, count: w * h * 3)
+            for i in 0..<(w * h) { rgb[i * 3] = r; rgb[i * 3 + 1] = g; rgb[i * 3 + 2] = b }
+            return .init(rgb: rgb, width: w, height: h)
+        }
+        let imgSingles = try imgInputs.map { try emb.embedImage($0) }
+        let imgBatch = try emb.embedBatch(imgInputs.map { .image($0) })
+        for i in 0..<imgInputs.count {
+            let cos = BidirLMMetalEmbedder.cosineSimilarity(imgSingles[i].embedding, imgBatch[i].embedding)
+            XCTAssertGreaterThan(cos, 0.9999, "Batched Vision item \(i) drifted vs single (cos=\(cos))")
+        }
+
+        // 4 mixed-duration audio clips (explicitly mixing <1s and >1s clips) batched through ONE Audio Transformer pass
+        let audDurs: [(Double, Double)] = [(0.6, 220.0), (1.5, 440.0), (2.3, 880.0), (3.8, 1760.0)]
+        let audInputs = audDurs.map { (dur, freq) -> BidirLMMetalEmbedder.AudioInput in
+            let n = Int(16_000.0 * dur)
+            let wav = (0..<n).map { k in Float(sin(2.0 * Double.pi * freq * Double(k) / 16_000.0)) }
+            return .init(samples16k: wav)
+        }
+        let audSingles = try audInputs.map { try emb.embedAudio($0) }
+        let audBatch = try emb.embedBatch(audInputs.map { .audio($0) })
+        for i in 0..<audInputs.count {
+            let cos = BidirLMMetalEmbedder.cosineSimilarity(audSingles[i].embedding, audBatch[i].embedding)
+            XCTAssertGreaterThan(cos, 0.9999, "Batched Audio item \(i) drifted vs single (cos=\(cos))")
+        }
+
+        // Mixed pre-encoded image + raw image + raw video + raw audio in one packed batch
+        let preImg = try emb.encodeImage(imgInputs[0])
+        let vidFrames = [imgInputs[0].rgb, imgInputs[0].rgb, imgInputs[0].rgb, imgInputs[0].rgb]
+        let vidIn = try BidirLMMetalEmbedder.VideoInput(framesRGB: vidFrames, width: 256, height: 256, fps: 2.0)
+        let vidSingle = try emb.embedVideo(vidIn)
+        let mixedBatch = try emb.embedBatch([
+            .encodedImage(preImg),
+            .image(imgInputs[1]),
+            .video(vidIn),
+            .audio(audInputs[0]),
+        ])
+        XCTAssertGreaterThan(BidirLMMetalEmbedder.cosineSimilarity(imgSingles[0].embedding, mixedBatch[0].embedding), 0.9999)
+        XCTAssertGreaterThan(BidirLMMetalEmbedder.cosineSimilarity(imgSingles[1].embedding, mixedBatch[1].embedding), 0.9999)
+        XCTAssertGreaterThan(BidirLMMetalEmbedder.cosineSimilarity(vidSingle.embedding, mixedBatch[2].embedding), 0.9999)
+        XCTAssertGreaterThan(BidirLMMetalEmbedder.cosineSimilarity(audSingles[0].embedding, mixedBatch[3].embedding), 0.9999)
+    }
+
+    func testVideoEndToEndEncodedReuseAndAsyncConcurrency() async throws {
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: Self.q8WeightsURL.path))
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: Self.tokenizerURL.path))
+
+        // 1. Load embedder via async API off MainActor/cooperative pool
+        let emb = try await BidirLMMetalEmbedder.loadAsync(
+            bundleDir: Self.repoRoot, weightsURL: Self.q8WeightsURL, tokenizerURL: Self.tokenizerURL
+        )
+
+        // 2. Build a 4-frame red video and verify encodeVideo + embedVideo(encoded:) == embedVideo(raw)
+        var redFrame = [UInt8](repeating: 0, count: 256 * 256 * 3)
+        var blueFrame = [UInt8](repeating: 0, count: 256 * 256 * 3)
+        for i in 0..<(256 * 256) {
+            redFrame[i * 3] = 220; redFrame[i * 3 + 1] = 30; redFrame[i * 3 + 2] = 30
+            blueFrame[i * 3] = 30; blueFrame[i * 3 + 1] = 30; blueFrame[i * 3 + 2] = 220
+        }
+        let redVid = try BidirLMMetalEmbedder.VideoInput(framesRGB: [redFrame, redFrame, redFrame, redFrame], width: 256, height: 256, fps: 2.0)
+        let blueVid = try BidirLMMetalEmbedder.VideoInput(framesRGB: [blueFrame, blueFrame, blueFrame, blueFrame], width: 256, height: 256, fps: 2.0)
+
+        let rawRed = try await emb.embedVideoAsync(redVid)
+        let encRed = try await emb.encodeVideoAsync(redVid)
+        let reusedRed = try await emb.embedVideoAsync(encoded: encRed)
+        XCTAssertEqual(rawRed.embedding, reusedRed.embedding, "Pre-encoded video reuse must be bit-identical to raw embedVideo")
+
+        let rawBlue = try await emb.embedVideoAsync(blueVid)
+        let tRed = try await emb.embedTextAsync("A video with a red background.")
+        let tBlue = try await emb.embedTextAsync("A video with a blue background.")
+        XCTAssertGreaterThan(
+            BidirLMMetalEmbedder.cosineSimilarity(tRed.embedding, rawRed.embedding),
+            BidirLMMetalEmbedder.cosineSimilarity(tRed.embedding, rawBlue.embedding)
+        )
+        XCTAssertGreaterThan(
+            BidirLMMetalEmbedder.cosineSimilarity(tBlue.embedding, rawBlue.embedding),
+            BidirLMMetalEmbedder.cosineSimilarity(tBlue.embedding, rawRed.embedding)
+        )
+
+        // 3. Concurrent TaskGroup stress + releaseTransientMemoryAsync interleaving
+        let expectedRed = tRed.embedding
+        let expectedBlue = tBlue.embedding
+        try await withThrowingTaskGroup(of: (Int, [Float]).self) { group in
+            for i in 0..<8 {
+                let text = (i % 2 == 0) ? "A video with a red background." : "A video with a blue background."
+                group.addTask {
+                    let r = try await emb.embedTextAsync(text)
+                    return (i, r.embedding)
+                }
+            }
+            group.addTask {
+                try await emb.releaseTransientMemoryAsync(resetBackboneArena: false)
+                return (-1, [])
+            }
+            for try await (idx, vec) in group where idx >= 0 {
+                let ref = (idx % 2 == 0) ? expectedRed : expectedBlue
+                XCTAssertEqual(vec, ref, "Concurrent async embed \(idx) corrupted output")
+            }
+        }
+
+        // 4. Cooperative Task cancellation before GPU dispatch
+        let cancelledTask = Task {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            return try await emb.embedTextAsync("Should be cancelled")
+        }
+        cancelledTask.cancel()
+        do {
+            _ = try await cancelledTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
     }
 }

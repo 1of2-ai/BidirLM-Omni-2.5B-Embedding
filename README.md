@@ -1,6 +1,6 @@
 # BidirLM-Omni-2.5B-Embedding — Native Metal 4 / MPP Engine (macOS 26.2+)
 
-Bare-metal **Swift 6.4 + Metal 4.0 / `MetalPerformancePrimitives` (`MPP`)** omnimodal embedding engine (`BidirLMMetal`, **macOS 26.2+** across **M1–M6+**) for **[BidirLM/BidirLM-Omni-2.5B-Embedding](https://huggingface.co/BidirLM/BidirLM-Omni-2.5B-Embedding) (Apache-2.0)** — jointly embedding **text, images, audio, and interleaved multimodal prompts** into a shared 2048-dimensional space with zero Python, zero PyTorch, and zero CoreML static-shape constraints.
+Bare-metal **Swift 6.4 + Metal 4.0 / `MetalPerformancePrimitives` (`MPP`)** omnimodal embedding engine (`BidirLMMetal`, **macOS 26.2+** across **M1–M6+**) for **[BidirLM/BidirLM-Omni-2.5B-Embedding](https://huggingface.co/BidirLM/BidirLM-Omni-2.5B-Embedding) (Apache-2.0)** — jointly embedding **text, images, multi-frame video, audio, and interleaved multimodal prompts** into a shared 2048-dimensional space with zero Python, zero PyTorch, and zero CoreML static-shape constraints.
 
 Designed as a sibling project to `H2O-Lightning-4B` (`H2OLightningMetal`), sharing the same single-file zero-copy `mmap` weight architecture, precompiled Metal 4.0 / MPP shader library, M1–M6 cross-chip `MetalDeviceProfile`, and verification-gate discipline.
 
@@ -28,7 +28,8 @@ Designed as a sibling project to `H2O-Lightning-4B` (`H2OLightningMetal`), shari
 
 - **Memory Diet, Demand-Paged Towers & Explicit Reclamation:** Single 256B-aligned aliased backbone scratch workspace (`MetalScratchArena`: `18.4 MiB` at `S=512` on 8 GB Macs) + lazy `MetalVisionEncoder` (`0 B` until first image, `97.2 MiB` peak at `1280×736`) + lazy `MetalAudioEncoder` (`0 B` until first audio, capped at `45.9 MiB` via 1–2 chunk CNN micro-batching even on 30-second clips). Zero-copy `mmap` ensures text-only workloads page in **0 MiB** of vision or audio weights — total resident text footprint is **~1.42 GiB** (Standard `q8`) or **~1.17 GiB** (Compact `q4_compact`). Call `releaseTransientMemory(resetBackboneArena:)` to return tower scratch to `0 B`.
 - **Dual-Dtype `int8_g32` / `fp16` Towers:** Both release bundles default to `int8_g32` linear weights in the Vision and Audio towers (saving **603 MiB** on disk — `2.390 GiB` Standard / `2.144 GiB` Compact — with `<0.00005` end-to-end cosine impact). Pass `--fp16-towers` to `scripts/pack_metal_weights.py` if you want lossless FP16 towers; `BidirLMMetal` reads either archive transparently from the manifest.
-- **Packed Variable-Length Bidirectional FlashAttention-2 & Async FIFO Pipelining:** Both `flash_attn2_bidir_backbone` (`D = 128`, GQA 2:1, 8 KB shared memory) and `flash_attn2_tower_windowed` (`D = 64`, 16 heads) dispatch per-segment `VarlenTileDesc` tiles. `embedBatch` runs CPU tokenization, EXIF-aware image prep, and Whisper mel extraction outside the GPU lock, submits tower command buffers asynchronously, and waits once on the backbone command buffer (`0.999999` parity vs single-item execution).
+- **Packed Variable-Length Bidirectional FlashAttention-2 (`Bc = 128`) & Batched Multimodal Towers:** Both `flash_attn2_bidir_backbone` (`D = 128`, GQA 2:1, `Bc = 128`, 8 KB in-place shared memory) and `flash_attn2_tower_windowed` (`D = 64`, 16 heads, `Bc = 128`, 8 KB shared memory) dispatch per-segment `VarlenTileDesc` tiles (-12% FA2 latency on `1280×736` Vision, -38% on small/audio tiles). `embedBatch` runs CPU preprocessing outside the GPU lock and packs raw images/videos into a single memory-bounded batched ViT pass and raw audio clips into a single batched Audio Transformer pass (`0.999999` parity vs single-item execution).
+- **Native Multi-Frame Video (`temporal_patch_size = 2`) & Swift 6 `async/await`:** `VideoPreprocess` mirrors `Qwen3VLVideoProcessor` (`VideoGeometry.smartResize`, uniform `fps=2` / `numFrames` sampling, `<%.1f seconds>` midpoint timestamps, and `AVAssetImageGenerator` `.mp4`/`.mov` decoding) while `MetalVisionEncoder` pairs consecutive frames directly on GPU via `bicubic_vert_pack_pillow` (`temporalSlot`), isolates each temporal slice with `VarlenTileDesc`, and chunks long videos automatically to bound scratch RAM. `BidirLMMetalEmbedder` exposes a full non-blocking `async/await` surface (`loadAsync`, `embed*Async`, `embedBatchAsync`, `VideoInput.load(url:)`, `releaseTransientMemoryAsync`) off Swift's cooperative thread pool with cooperative `Task` cancellation.
 - **Zero-ObjC BPE Tokenizer, Full EXIF Orientation & Streaming Audio Resampling:** `Qwen3Tokenizer` parses the 11 MB `tokenizer.json` directly over UTF-8 bytes (`~49 ms`), isolates special tokens on untrusted user text (`allowSpecialTokens: false`), and rejects media-only `prompt:` overrides (`TemplateError.promptRequiresTextPart`) matching upstream `chat_template.jinja`. `ImagePreprocess.loadRGB` honors all 8 EXIF orientation tags by default (`applyExifOrientation: true`), and `WhisperMel` reads/resamples arbitrarily long audio without truncation.
 - **M1–M4 & M5/M6+ NAX Dispatch:** Automatically selects `qmv` (`M ≤ 4`), multi-row `qmv_batch` (`5 ≤ M ≤ 8`), and tiled `BM ∈ {16, 32, 64}` MPP kernels on M1–M4 (capping SwiGLU at `BM ≤ 32` on static-register M1/M2), and activates native `half × int8_t` and `half × uint4b_format` `mpp::tensor_ops::matmul2d` (`BK = 32`, `BM ∈ {16, 32, 64, 128}`, `qmvMaxM = 8`) on M5/M6+ (`Apple10+`). Supports `--nax-mode auto|native|tiled` and `--profile <preset>` for deterministic A/B benchmarking.
 
@@ -45,13 +46,14 @@ Designed as a sibling project to `H2O-Lightning-4B` (`H2OLightningMetal`), shari
 
 | Gate | Scope | Metal Standard (`q8`, `int8_g32` towers) | Metal Compact (`q4_compact`, `int8_g32` towers) | Receipt |
 |---|---|---|---|---|
-| **M0 / Unit / XC** | Affine quant gate + 20 Swift host, kernel, corruption & M1–M6 tests | **20/20 Swift PASS** (`dev mean = 0.999546`, all 62 PSOs verified, M1/M4/M5 cos `> 0.9999`) | **M0 PASS** (`dev mean = 0.993799`) | `receipts/gate_m0_*.json` |
-| **M-G1 (Vision)** | 7 dynamic images (`100×100` to `1280×736`) + DeepStack taps 0 & 1 vs HF BF16 | Worst img **`0.998467`**, DS0 **`0.999933`**, DS1 **`0.999104`** | Shared identical `int8_g32` vision tower | `receipts/gate_metal_vision_g1.json` |
-| **M-G2 (Audio)** | 6 clips (`0.5s`–`9.5s`, 16 kHz + 44.1 kHz CoreAudio resampled) vs **HF FP32** | Worst 16 kHz **`0.999300`**, worst row **`0.969725`**, 44.1 kHz **`0.999911`** | Shared identical `int8_g32` audio tower | `receipts/gate_metal_audio_g2.json` |
-| **M-G3 (`dev`)** | 18 text + prompted + multilingual + 549-tok + image + audio + mixed items | **18/18 PASS**, mean **`0.999536`**, min **`0.998875`** | **18/18 PASS**, mean **`0.993823`**, min **`0.988853`** | `receipts/gate_metal_*all.json` |
-| **M-G3 (`heldout`)** | 11 untouched held-out items (incl. multi-image & tri-modal text+img+audio) | **11/11 PASS**, mean **`0.999542`**, min **`0.999117`** | **11/11 PASS**, mean **`0.994128`**, min **`0.991501`** | `receipts/gate_metal_*all.json` |
+| **M0 / Unit / XC** | Affine quant gate + 25 Swift host, kernel, video, batched-tower, async & M1–M6 tests | **25/25 Swift PASS** (`dev mean = 0.999546`, all 62 PSOs verified, M1/M4/M5 cos `> 0.9999`) | **M0 PASS** (`dev mean = 0.993799`) | `receipts/gate_m0_*.json` |
+| **M-G1 (Vision)** | 7 dynamic images (`100×100` to `1280×736`) + DeepStack taps 0 & 1 vs HF FP32 | Worst img **`0.998457`**, DS0 **`0.999933`**, DS1 **`0.999102`** | Shared identical `int8_g32` vision tower | `receipts/gate_metal_vision_g1.json` |
+| **M-G2 (Audio)** | 6 clips (`0.5s`–`9.5s`, 16 kHz + 44.1 kHz CoreAudio resampled) vs **HF FP32** | Worst 16 kHz **`0.999453`**, worst row **`0.976807`**, 44.1 kHz **`0.999911`** | Shared identical `int8_g32` audio tower | `receipts/gate_metal_audio_g2.json` |
+| **M-G3 (`dev`)** | 18 text + prompted + multilingual + 549-tok + image + audio + mixed items | **18/18 PASS**, mean **`0.999536`**, min **`0.998869`** | **18/18 PASS**, mean **`0.993815`**, min **`0.988831`** | `receipts/gate_metal_*all.json` |
+| **M-G3 (`heldout`)** | 11 untouched held-out items (incl. multi-image & tri-modal text+img+audio) | **11/11 PASS**, mean **`0.999543`**, min **`0.999141`** | **11/11 PASS**, mean **`0.994125`**, min **`0.991515`** | `receipts/gate_metal_*all.json` |
+| **M-G3V (Video)** | 4/5/6-frame videos (odd pad + non-32 resize) + `[image, video, text]` + Text↔Video vs HF BF16/FP32 | **7/7 PASS**, mean **`0.999572`** (min **`0.999447`**), tower **`0.999043`**, DS0 **`0.999957`**, TV top-1 **100%** | **7/7 PASS**, mean **`0.994201`** (min **`0.991731`**), TV top-1 **100%** | `receipts/gate_metal_video.json` |
 | **M-G4 (Batch/Det)** | Cross-modal retrieval + repeat bit-equality + packed varlen multimodal batch | **PASS** (`TI/TA 100%`, `repeat_bit_equal = true`, batch min cos **`0.999999`**) | **PASS** (`TI/TA 100%`, `repeat_bit_equal = true`, batch min cos **`0.999999`**) | `receipts/gate_metal_*all.json` |
-| **M-G5 (Bench)** | End-to-end Swift 6.4 CLI latency & throughput across all 3 modalities | **`13.9 ms`** short text, **`35.8 emb/s`** batch, **`53.7 ms`** img, **`28.4 ms`** 2s audio | **`13.9 ms`** short text, **`35.7 emb/s`** batch, **`54.2 ms`** img, **`29.4 ms`** 2s audio | `receipts/bench_metal*.json` |
+| **M-G5 (Bench)** | End-to-end Swift 6.4 CLI latency & throughput across all modalities | **`13.9 ms`** short text, **`35.8 emb/s`** batch, **`53.7 ms`** img, **`28.4 ms`** 2s audio | **`13.9 ms`** short text, **`35.7 emb/s`** batch, **`54.2 ms`** img, **`29.4 ms`** 2s audio | `receipts/bench_metal*.json` |
 
 ## Quick Usage (Swift 6.4, Pure Metal 4, macOS 26.2+)
 
@@ -59,31 +61,36 @@ Designed as a sibling project to `H2O-Lightning-4B` (`H2OLightningMetal`), shari
 import BidirLMMetal
 
 // Auto-detects M1..M6 GPU tier & mmaps bidirlm_omni_2.5b_q8.bidirmetal (<10 ms mmap, ~95 ms total init)
+// Also available non-blocking off MainActor: `try await BidirLMMetalEmbedder.loadAsync(bundleDir: ...)`
 let embedder = try BidirLMMetalEmbedder(bundleDir: metalBundleDir)
 
 // 1. Text embedding (~13.9 ms short, ~36.2 ms medium on M4 Max)
-let textEmb = try embedder.embedText("An image with a red background.")
+let textEmb = try await embedder.embedTextAsync("An image with a red background.")
 
-// 2. Reusable GPU-resident image (EXIF-aware by default) & audio encodings (zero CPU readback!)
-let img = try embedder.encodeImage(.init(url: photoURL))
-let aud = try embedder.encodeAudio(.init(url: clipURL))
-let imgEmb = try embedder.embedImage(encoded: img)
-let audEmb = try embedder.embedAudio(encoded: aud)
+// 2. Reusable GPU-resident image (EXIF-aware), video (.mp4/.mov @ 2 fps), & audio encodings (zero CPU readback!)
+let img = try await embedder.encodeImageAsync(.init(url: photoURL))
+let vid = try await embedder.encodeVideoAsync(try await .load(url: clipMovieURL, fps: 2.0))
+let aud = try await embedder.encodeAudioAsync(.init(url: clipURL))
+let imgEmb = try await embedder.embedImageAsync(encoded: img)
+let vidEmb = try await embedder.embedVideoAsync(encoded: vid)
+let audEmb = try await embedder.embedAudioAsync(encoded: aud)
 
 // Direct cross-modal cosine similarity in the shared 2048-d space
 let textImgSim = BidirLMMetalEmbedder.cosineSimilarity(textEmb.embedding, imgEmb.embedding)
+let textVidSim = BidirLMMetalEmbedder.cosineSimilarity(textEmb.embedding, vidEmb.embedding)
 let textAudSim = BidirLMMetalEmbedder.cosineSimilarity(textEmb.embedding, audEmb.embedding)
 
-// 3. Interleaved tri-modal prompt + packed variable-length batching (~35.8 emb/s!)
-let batch = try embedder.embedBatch([
+// 3. Interleaved omni prompts + packed variable-length batching (batched Vision/Audio towers + backbone!)
+let batch = try await embedder.embedBatchAsync([
     .text("Retrieve technical documentation.", prompt: "Match relevant engineering notes."),
     .encodedImage(img),
+    .encodedVideo(vid),
     .encodedAudio(aud),
-    .init(parts: [.encodedImage(img), .encodedAudio(aud), .text("Scene with audio context.")]),
+    .init(parts: [.encodedImage(img), .encodedVideo(vid), .encodedAudio(aud), .text("Scene with video and audio.")]),
 ])
 
 // 4. Optional: reclaim Vision & Audio scratch buffers back to 0 B after media bursts
-try embedder.releaseTransientMemory(resetBackboneArena: false)
+try await embedder.releaseTransientMemoryAsync(resetBackboneArena: false)
 ```
 
 ## Build, Test & Benchmark CLI
@@ -92,7 +99,7 @@ try embedder.releaseTransientMemory(resetBackboneArena: false)
 # Recompile Metal 4.0 + MPP shader library (macOS 26.2+) and verify M1..M6 offline translation
 ./swift/build_metallib.sh --verify-archs
 
-# Run all 20 Swift host, kernel, corruption, memory-budget & cross-chip tests
+# Run all 25 Swift host, kernel, video, batched-tower, async & cross-chip tests
 cd swift && swift test
 
 # Build release CLI and run startup cross-modal probe or benchmark (including custom media)
@@ -111,18 +118,20 @@ swift build -c release
   --bundle ../exports/release/BidirLM-Omni-2.5B-Metal-Compact \
   --profile m5-max --nax-mode native
 
-# Embed any ordered sequence of text, images, and/or audio directly from CLI
+# Embed any ordered sequence of text, images, videos (.mp4/.mov), and/or audio directly from CLI
 .build/release/bidirlm-cli embed \
   --bundle ../exports/release/BidirLM-Omni-2.5B-Metal \
   --image ../work/fixtures/images/landscape_640x360.png \
+  --video /path/to/clip.mp4 --video-fps 2 \
   --audio ../work/fixtures/audio/short_0p5s.wav \
-  --text "Geometric scene paired with an A-major chord." \
+  --text "Geometric scene paired with video and an A-major chord." \
   --normalize
 
-# Stream JSONL batches over stdin/stdout with packed GPU batching
-printf '%s\n%s\n' \
+# Stream JSONL batches over stdin/stdout with batched Vision/Audio towers & packed GPU backbone
+printf '%s\n%s\n%s\n' \
   '{"id":"q1","text":"A red square"}' \
   '{"id":"img1","image":"../work/fixtures/images/red_256.png"}' \
+  '{"id":"vid1","video":"/path/to/clip.mp4","fps":2.0}' \
   | .build/release/bidirlm-cli embed-batch \
       --bundle ../exports/release/BidirLM-Omni-2.5B-Metal \
       --batch-size 16 --normalize
@@ -131,11 +140,11 @@ printf '%s\n%s\n' \
 ## Repository Layout
 
 - `src/bidirlm_metal/quant.py` — Shared quantization, recipe policy, audio WAV loading, SHA-256, and cosine metric helpers used across `scripts/` and `gates/`.
-- `swift/Sources/BidirLMHost/` — Zero-dependency Swift host modules (`Qwen3Tokenizer`, `BidirLMChatTemplate`, `MRoPE`, `VisionGeometry` / `ImagePreprocess`, `WhisperMel` via `Accelerate` + `AVFoundation`).
-- `swift/Sources/BidirLMMetal/` — Bare-metal Metal 4 + MPP inference engine (`MetalDeviceProfile`, `MetalWeightStore`, `MetalPipelineLibrary`, `MetalScratchArena`, `MetalVisionEncoder`, `MetalAudioEncoder`, `BidirLMMetalEmbedder`), precompiled `Resources/BidirLMShaders.metallib`, and MSL kernels (`Shaders/{MathUtils.h,QuantMatMul.metal,FlashAttention.metal,AudioConv.metal,NormAndPreprocess.metal}`).
-- `swift/Sources/BidirLMCLI/` — CLI supporting `probe`, `embed`, `embed-batch` (JSONL), `gate`, and `bench` with strict flag validation, `--profile`, `--nax-mode`, and `--no-exif`.
+- `swift/Sources/BidirLMHost/` — Zero-dependency Swift host modules (`Qwen3Tokenizer`, `BidirLMChatTemplate`, `MRoPE`, `VisionGeometry` / `ImagePreprocess`, `VideoGeometry` / `VideoPreprocess` via `AVFoundation`, `WhisperMel` via `Accelerate` + `AVFoundation`).
+- `swift/Sources/BidirLMMetal/` — Bare-metal Metal 4 + MPP inference engine (`MetalDeviceProfile`, `MetalWeightStore`, `MetalPipelineLibrary`, `MetalScratchArena`, `MetalVisionEncoder`, `MetalAudioEncoder`, `BidirLMMetalEmbedder`, `BidirLMMetalEmbedder+Async`), precompiled `Resources/BidirLMShaders.metallib`, and MSL kernels (`Shaders/{MathUtils.h,QuantMatMul.metal,FlashAttention.metal,AudioConv.metal,NormAndPreprocess.metal}`).
+- `swift/Sources/BidirLMCLI/` — CLI supporting `probe`, `embed`, `embed-batch` (JSONL), `gate`, and `bench` with strict flag validation, `--video` / `--video-fps` / `--video-frames`, `--profile`, `--nax-mode`, and `--no-exif`.
 - `scripts/pack_metal_weights.py` & `scripts/package_release.py` — Packs `bidirlm_omni_2.5b_{q8,q4_compact}.bidirmetal` (`BIDIRM01`, default `int8_g32` towers or `--fp16-towers`) and assembles `exports/release/BidirLM-Omni-2.5B-{Metal,Metal-Compact}/` bundles with `SHA256SUMS`.
-- `gates/` & `receipts/` — Authoritative PyTorch BF16/FP32 oracle (`record_oracle.py`), M0 affine quantization gate (`quant_affine_eval.py`), end-to-end Metal verification runner (`gate_metal_all.py`), and JSON verification receipts.
+- `gates/` & `receipts/` — Authoritative PyTorch BF16/FP32 oracle (`record_oracle.py`), M0 affine quantization gate (`quant_affine_eval.py`), end-to-end Metal verification runner (`gate_metal_all.py`), PyTorch video oracle gate (`gate_metal_video.py`), and JSON verification receipts.
 
 ## License
 

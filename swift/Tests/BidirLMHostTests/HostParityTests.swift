@@ -1,4 +1,6 @@
+import AVFoundation
 import CoreGraphics
+import CoreVideo
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -319,6 +321,151 @@ final class HostParityTests: XCTestCase {
         // Invalid sample rate / empty input throws cleanly
         XCTAssertThrowsError(try WhisperMel.resampleTo16k(samples: [0.1], sampleRate: 0))
         XCTAssertThrowsError(try WhisperMel.extractLogMel(samples16k: []))
+    }
+
+    func testVideoPreprocessSmartResizeTimestampsSamplingAndChatTemplate() throws {
+        // 1. VideoGeometry.smartResize (even, odd, small upscale, large maxPixels downscale, validation errors)
+        let g4 = try VideoGeometry.smartResize(numFrames: 4, width: 320, height: 240)
+        XCTAssertEqual(g4.gridTHW.0, 2)
+        XCTAssertEqual(g4.gridTHW.1, 16)
+        XCTAssertEqual(g4.gridTHW.2, 20)
+        XCTAssertEqual(g4.numTokens, 160)
+
+        let g5 = try VideoGeometry.smartResize(numFrames: 5, width: 256, height: 256)
+        XCTAssertEqual(g5.temporalSlices, 3)
+        XCTAssertEqual(g5.numTokens, 192)
+
+        let gWide = try VideoGeometry.smartResize(numFrames: 6, width: 480, height: 270)
+        XCTAssertEqual(gWide.gridTHW.0, 3)
+        XCTAssertEqual(gWide.gridTHW.1, 16)
+        XCTAssertEqual(gWide.gridTHW.2, 30)
+
+        let gTiny = try VideoGeometry.smartResize(numFrames: 4, width: 16, height: 16)
+        XCTAssertGreaterThanOrEqual(gTiny.width, 32)
+        XCTAssertGreaterThanOrEqual(gTiny.height, 32)
+
+        let gCapped = try VideoGeometry.smartResize(numFrames: 8, width: 1920, height: 1080, maxPixels: 512_000)
+        XCTAssertLessThanOrEqual(gCapped.numFrames * gCapped.width * gCapped.height, 512_000)
+
+        XCTAssertThrowsError(try VideoGeometry.smartResize(numFrames: 1, width: 256, height: 256))
+        XCTAssertThrowsError(try VideoGeometry.smartResize(numFrames: 4, width: 10000, height: 16))
+
+        // 2. Sampling + timestamps (even & odd duplication)
+        let idx4 = try VideoPreprocess.sampleFrameIndices(totalFrames: 48, sourceFPS: 24.0, targetFPS: 2.0)
+        XCTAssertEqual(idx4.count, 4)
+        XCTAssertEqual(idx4.first, 0)
+        XCTAssertEqual(idx4.last, 47)
+        XCTAssertThrowsError(try VideoPreprocess.sampleFrameIndices(totalFrames: 48, sourceFPS: 24.0, targetFPS: 2.0, numFrames: 4))
+
+        let tsOdd = try VideoPreprocess.calculateSliceTimestamps(frameIndices: [0, 1, 2, 3, 4], videoFPS: 2.0)
+        XCTAssertEqual(tsOdd.count, 3)
+        XCTAssertEqual(tsOdd[0], 0.25, accuracy: 1e-9)
+        XCTAssertEqual(tsOdd[1], 1.25, accuracy: 1e-9)
+        XCTAssertEqual(tsOdd[2], 2.0, accuracy: 1e-9)
+        XCTAssertEqual(VideoPreprocess.formatSliceTimestamp(0.25), "<0.2 seconds>")
+        XCTAssertEqual(VideoPreprocess.formatSliceTimestamp(1.5), "<1.5 seconds>")
+
+        // 3. ChatTemplate .video expansion + M-RoPE multi-slice & mixed [image, video, text]
+        let tokURL = try makeSyntheticTokenizerURL()
+        defer { try? FileManager.default.removeItem(at: tokURL.deletingLastPathComponent()) }
+        let tok = try Qwen3Tokenizer(tokenizerJSONURL: tokURL)
+        let mixed = try BidirLMChatTemplate.prepare(
+            parts: [
+                .image(numTokens: 4, gridTHW: (1, 4, 4)),
+                .video(numTokens: 8, gridTHW: (2, 4, 4), frameTimestamps: [0.25, 1.25]),
+                .text("describe"),
+            ],
+            prompt: "Match video",
+            tokenizer: tok
+        )
+        XCTAssertEqual(mixed.totalImageTokens, 12)
+        XCTAssertEqual(mixed.imageSpans.count, 3) // 1 image + 2 video slices
+        let videoPadCount = mixed.inputIds.filter { $0 == Int32(BidirLMChatTemplate.videoPadTokenId) }.count
+        XCTAssertEqual(videoPadCount, 8)
+        let (pt, ph, pw) = try MRoPE.computePositions(prepared: mixed)
+        XCTAssertEqual(pt.count, mixed.seqLen)
+        XCTAssertEqual(ph.count, mixed.seqLen)
+        XCTAssertEqual(pw.count, mixed.seqLen)
+        // Video-only request with non-empty prompt must throw promptRequiresTextPart
+        XCTAssertThrowsError(try BidirLMChatTemplate.prepare(
+            parts: [.video(numTokens: 8, gridTHW: (2, 4, 4), frameTimestamps: [0.25, 1.25])],
+            prompt: "Should fail",
+            tokenizer: tok
+        )) { err in
+            XCTAssertEqual(err as? BidirLMChatTemplate.TemplateError, .promptRequiresTextPart)
+        }
+    }
+
+    func testAVFoundationMovieRoundTripSyncAndAsync() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bidirlm_vid_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let mp4URL = tmpDir.appendingPathComponent("sample.mp4")
+
+        // Write a real 2-second 4-frame H.264 .mp4 using AVAssetWriter (frames: red, green, blue, white)
+        let w = 160, h = 128
+        let writer = try AVAssetWriter(outputURL: mp4URL, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: w,
+            AVVideoHeightKey: h,
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: w,
+                kCVPixelBufferHeightKey as String: h,
+            ]
+        )
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+
+        let colors: [(UInt8, UInt8, UInt8)] = [(220, 30, 30), (30, 210, 40), (30, 40, 220), (235, 235, 235)]
+        for (i, c) in colors.enumerated() {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, nil, &pb)
+            let buf = try XCTUnwrap(pb)
+            CVPixelBufferLockBaseAddress(buf, [])
+            let base = CVPixelBufferGetBaseAddress(buf)!.assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(buf)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let off = y * bpr + x * 4
+                    base[off + 0] = c.2 // B
+                    base[off + 1] = c.1 // G
+                    base[off + 2] = c.0 // R
+                    base[off + 3] = 255 // A
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buf, [])
+            // 2 fps -> 0.0s, 0.5s, 1.0s, 1.5s
+            let pts = CMTime(value: CMTimeValue(i), timescale: 2)
+            XCTAssertTrue(adaptor.append(buf, withPresentationTime: pts))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+
+        let loadedAsync = try await VideoPreprocess.loadFramesAsync(from: mp4URL, numFrames: 4)
+        XCTAssertEqual(loadedAsync.numFrames, 4)
+        XCTAssertEqual(loadedAsync.width, w)
+        XCTAssertEqual(loadedAsync.height, h)
+        // Frame 0 should be strongly red (H.264 compression tolerance)
+        let f0 = loadedAsync.framesRGB[0]
+        let mid = (h / 2 * w + w / 2) * 3
+        XCTAssertGreaterThan(Int(f0[mid + 0]), 160)
+        XCTAssertLessThan(Int(f0[mid + 2]), 80)
+
+        let loadedSync = try VideoPreprocess.loadFrames(from: mp4URL, numFrames: 4)
+        XCTAssertEqual(loadedSync.numFrames, 4)
+        XCTAssertEqual(loadedSync.framesRGB[0], loadedAsync.framesRGB[0])
     }
 
     // MARK: - Oracle Parity Tests (Skipped Automatically on Clean Checkout Without Local Models/Fixtures)

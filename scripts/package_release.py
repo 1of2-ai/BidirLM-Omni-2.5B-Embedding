@@ -36,6 +36,7 @@ TOKENIZER_FILES = (
 CONFIG_FILES = (
     "config.json",
     "preprocessor_config.json",
+    "video_preprocessor_config.json",
     "processor_config.json",
     "modules.json",
     "sentence_bert_config.json",
@@ -121,6 +122,7 @@ def package_bundle(model_dir: Path, compact: bool, out_dir: Path | None = None) 
             "receipts/gate_m0_q4_compact.json",
             "receipts/gate_metal_vision_g1.json",
             "receipts/gate_metal_audio_g2.json",
+            "receipts/gate_metal_video.json",
             "receipts/gate_metal_compact_all.json",
             "receipts/bench_metal_compact.json",
         )
@@ -132,6 +134,7 @@ def package_bundle(model_dir: Path, compact: bool, out_dir: Path | None = None) 
             "receipts/gate_m0_q8.json",
             "receipts/gate_metal_vision_g1.json",
             "receipts/gate_metal_audio_g2.json",
+            "receipts/gate_metal_video.json",
             "receipts/gate_metal_all.json",
             "receipts/bench_metal.json",
         )
