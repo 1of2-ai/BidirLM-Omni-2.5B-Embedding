@@ -3,77 +3,157 @@ import BidirLMMetal
 import Foundation
 import Metal
 
-private func usage() -> Never {
+private func usage(exitCode: Int32 = 2) -> Never {
     fputs("""
     bidirlm-cli — Native Metal 4 / MPP CLI for BidirLM-Omni-2.5B-Embedding (macOS 26.2+)
 
     Commands:
-      probe  --bundle <dir> | (--weights <file> --tokenizer <file>) [--profile <preset>] [--nax-mode auto|native|tiled] [--out <json>]
-      embed  --bundle <dir> | (--weights <file> --tokenizer <file>) [--text <str>] [--image <path>] [--audio <path>] [--prompt <str>] [--normalize] [--out <json>]
-      gate   --bundle <dir> | (--weights <file> --tokenizer <file>) --manifest <path> --repo-root <dir> [--profile <preset>] [--nax-mode auto|native|tiled] --out <json> [--out-bin <bin>]
-      bench  --bundle <dir> | (--weights <file> --tokenizer <file>) [--image <path>] [--audio <path>] [--profile <preset>] [--nax-mode auto|native|tiled] [--out <json>]
+      probe       --bundle <dir> | (--weights <file> --tokenizer <file>) [--profile <preset>] [--nax-mode auto|native|tiled] [--out <json>]
+      embed       --bundle <dir> | (--weights <file> --tokenizer <file>) [--text <str>]... [--image <path>]... [--audio <path>]... [--prompt <str>] [--normalize] [--no-exif] [--out <json>]
+      embed-batch --bundle <dir> | (--weights <file> --tokenizer <file>) [--input <jsonl|->] [--batch-size <N>] [--normalize] [--no-exif] [--profile <preset>] [--nax-mode auto|native|tiled] [--out <jsonl>]
+      gate        --bundle <dir> | (--weights <file> --tokenizer <file>) --manifest <path> --repo-root <dir> [--dump-towers] [--profile <preset>] [--nax-mode auto|native|tiled] --out <json> [--out-bin <bin>]
+      bench       --bundle <dir> | (--weights <file> --tokenizer <file>) [--image <path>]... [--audio <path>]... [--profile <preset>] [--nax-mode auto|native|tiled] [--out <json>]
+
+    Note: `embed` preserves the exact CLI order and multiplicity of `--text`, `--image`, and `--audio`.
 
     """, stderr)
-    exit(2)
+    exit(exitCode)
 }
 
-private struct CommonArgs {
+private func failArgs(_ message: String) -> Never {
+    fputs("ERROR: \(message)\n\n", stderr)
+    usage(exitCode: 2)
+}
+
+private enum OrderedMediaArg {
+    case text(String)
+    case image(String)
+    case audio(String)
+}
+
+private struct ParsedArgs {
     var bundle: String?
     var weights: String?
     var tokenizer: String?
     var profile: String?
     var naxMode: String = "auto"
     var out: String?
+    var outBin: String?
+    var manifest: String?
+    var repoRoot: String?
+    var prompt: String?
+    var input: String?
+    var batchSize: Int = 16
+    var normalize = false
+    var dumpTowers = false
+    var applyExif = true
+    var orderedMedia: [OrderedMediaArg] = []
+    var images: [String] = []
+    var audios: [String] = []
 }
 
-private func parseCommon(_ args: [String]) -> (CommonArgs, [String: String], Set<String>) {
-    var c = CommonArgs()
-    var kv = [String: String]()
-    var flags = Set<String>()
+private func parseArgs(command: String, args: [String]) -> ParsedArgs {
+    let commonValueKeys: Set<String> = ["bundle", "weights", "tokenizer", "profile", "nax-mode", "out"]
+    let allowedValueKeys: Set<String>
+    let allowedBoolFlags: Set<String>
+
+    switch command {
+    case "probe":
+        allowedValueKeys = commonValueKeys
+        allowedBoolFlags = []
+    case "embed":
+        allowedValueKeys = commonValueKeys.union(["text", "image", "audio", "prompt"])
+        allowedBoolFlags = ["normalize", "no-exif"]
+    case "embed-batch":
+        allowedValueKeys = commonValueKeys.union(["input", "batch-size"])
+        allowedBoolFlags = ["normalize", "no-exif"]
+    case "gate":
+        allowedValueKeys = commonValueKeys.union(["manifest", "repo-root", "out-bin"])
+        allowedBoolFlags = ["dump-towers"]
+    case "bench":
+        allowedValueKeys = commonValueKeys.union(["image", "audio"])
+        allowedBoolFlags = ["no-exif"]
+    default:
+        failArgs("Unknown command '\(command)'")
+    }
+
+    var p = ParsedArgs()
     var i = 0
     while i < args.count {
-        let a = args[i]
-        if a.hasPrefix("--") {
-            let key = String(a.dropFirst(2))
-            if key == "normalize" || key == "dump-towers" {
-                flags.insert(key)
-                i += 1
-                continue
-            }
-            guard i + 1 < args.count else { usage() }
-            let val = args[i + 1]
-            switch key {
-            case "bundle": c.bundle = val
-            case "weights": c.weights = val
-            case "tokenizer": c.tokenizer = val
-            case "profile": c.profile = val
-            case "nax-mode": c.naxMode = val
-            case "out": c.out = val
-            default: kv[key] = val
-            }
-            i += 2
-        } else {
-            i += 1
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            usage(exitCode: 0)
         }
+        guard arg.hasPrefix("--") else {
+            failArgs("Unexpected positional argument '\(arg)' for command '\(command)'")
+        }
+        let key = String(arg.dropFirst(2))
+        if allowedBoolFlags.contains(key) {
+            switch key {
+            case "normalize": p.normalize = true
+            case "dump-towers": p.dumpTowers = true
+            case "no-exif": p.applyExif = false
+            default: break
+            }
+            i += 1
+            continue
+        }
+        guard allowedValueKeys.contains(key) else {
+            failArgs("Unknown flag '--\(key)' for command '\(command)'")
+        }
+        guard i + 1 < args.count else {
+            failArgs("Missing value for '--\(key)'")
+        }
+        let val = args[i + 1]
+        switch key {
+        case "bundle": p.bundle = val
+        case "weights": p.weights = val
+        case "tokenizer": p.tokenizer = val
+        case "profile": p.profile = val
+        case "nax-mode": p.naxMode = val
+        case "out": p.out = val
+        case "out-bin": p.outBin = val
+        case "manifest": p.manifest = val
+        case "repo-root": p.repoRoot = val
+        case "prompt": p.prompt = val
+        case "input": p.input = val
+        case "batch-size":
+            guard let n = Int(val), n > 0 else {
+                failArgs("Invalid --batch-size '\(val)' (must be a positive integer)")
+            }
+            p.batchSize = n
+        case "text":
+            p.orderedMedia.append(.text(val))
+        case "image":
+            p.orderedMedia.append(.image(val))
+            p.images.append(val)
+        case "audio":
+            p.orderedMedia.append(.audio(val))
+            p.audios.append(val)
+        default:
+            failArgs("Unhandled flag '--\(key)'")
+        }
+        i += 2
     }
-    return (c, kv, flags)
+    return p
 }
 
-private func makeEmbedder(_ c: CommonArgs) throws -> BidirLMMetalEmbedder {
-    let nax = MetalDeviceProfile.NAXKernelMode(rawValue: c.naxMode) ?? .auto
+private func makeEmbedder(_ p: ParsedArgs) throws -> BidirLMMetalEmbedder {
+    guard let nax = MetalDeviceProfile.NAXKernelMode(rawValue: p.naxMode) else {
+        failArgs("Invalid --nax-mode '\(p.naxMode)' (expected: auto, native, or tiled)")
+    }
     let profOverride: MetalDeviceProfile?
-    if let pName = c.profile {
+    if let pName = p.profile {
         guard let preset = MetalDeviceProfile.Preset(rawValue: pName) else {
-            fputs("Unknown --profile '\(pName)'\n", stderr)
-            exit(2)
+            failArgs("Unknown --profile '\(pName)' (expected: m1-base, m1-max, m4-base, m4-max, m5-base, m5-max, m5-ultra, m6-base)")
         }
         profOverride = MetalDeviceProfile.preset(preset, naxMode: nax)
     } else {
         profOverride = nil
     }
-    let bundleURL = URL(fileURLWithPath: c.bundle ?? ".")
-    let wURL = c.weights.map { URL(fileURLWithPath: $0) }
-    let tURL = c.tokenizer.map { URL(fileURLWithPath: $0) }
+    let bundleURL = URL(fileURLWithPath: p.bundle ?? ".")
+    let wURL = p.weights.map { URL(fileURLWithPath: $0) }
+    let tURL = p.tokenizer.map { URL(fileURLWithPath: $0) }
     return try BidirLMMetalEmbedder(
         bundleDir: bundleURL,
         weightsURL: wURL,
@@ -95,8 +175,8 @@ private func writeJSON(_ obj: Any, to path: String?) throws {
     }
 }
 
-private func runProbe(_ c: CommonArgs) throws {
-    let emb = try makeEmbedder(c)
+private func runProbe(_ p: ParsedArgs) throws {
+    let emb = try makeEmbedder(p)
 
     let texts = [
         "An image with a red background.",
@@ -105,7 +185,6 @@ private func runProbe(_ c: CommonArgs) throws {
         "A high-pitched sound.",
     ]
 
-    // Synthetic 256x256 solid red & blue images (matching upstream README)
     var redRGB = [UInt8](repeating: 0, count: 256 * 256 * 3)
     var blueRGB = [UInt8](repeating: 0, count: 256 * 256 * 3)
     for i in 0..<(256 * 256) {
@@ -115,7 +194,6 @@ private func runProbe(_ c: CommonArgs) throws {
     let redImg = BidirLMMetalEmbedder.ImageInput(rgb: redRGB, width: 256, height: 256)
     let blueImg = BidirLMMetalEmbedder.ImageInput(rgb: blueRGB, width: 256, height: 256)
 
-    // Synthetic 2s 16 kHz sine waves (80 Hz bass & 7500 Hz high)
     let sr = 16_000
     var bass = [Float](repeating: 0, count: sr * 2)
     var high = [Float](repeating: 0, count: sr * 2)
@@ -144,7 +222,10 @@ private func runProbe(_ c: CommonArgs) throws {
     let out: [String: Any] = [
         "profile": emb.profile.summary,
         "recipe": emb.store.manifest.recipe,
+        "tower_quant": emb.store.manifest.resolvedTowerQuant,
         "mmap_ms": emb.store.loadSeconds * 1000.0,
+        "tokenizer_ms": emb.tokenizer.loadSeconds * 1000.0,
+        "pipeline_ms": emb.pipelines.loadSeconds * 1000.0,
         "init_ms": emb.initSeconds * 1000.0,
         "repeat_bit_equal": repeatBitEqual,
         "text_image_sim": tiSim,
@@ -153,27 +234,35 @@ private func runProbe(_ c: CommonArgs) throws {
         "text_audio_top1_ok": taOk,
         "pass": repeatBitEqual && tiOk && taOk,
     ]
-    try writeJSON(out, to: c.out)
+    try writeJSON(out, to: p.out)
     if !(repeatBitEqual && tiOk && taOk) { exit(1) }
 }
 
-private func runEmbed(_ c: CommonArgs, kv: [String: String], flags: Set<String>) throws {
-    let emb = try makeEmbedder(c)
+private func runEmbed(_ p: ParsedArgs) throws {
+    guard !p.orderedMedia.isEmpty else {
+        failArgs("`embed` requires at least one --text, --image, or --audio argument")
+    }
+    let emb = try makeEmbedder(p)
     var parts = [BidirLMMetalEmbedder.MultimodalPart]()
-    if let imgPath = kv["image"] {
-        parts.append(.image(try BidirLMMetalEmbedder.ImageInput(url: URL(fileURLWithPath: imgPath))))
+    parts.reserveCapacity(p.orderedMedia.count)
+    for item in p.orderedMedia {
+        switch item {
+        case .text(let s):
+            parts.append(.text(s))
+        case .image(let path):
+            parts.append(.image(try BidirLMMetalEmbedder.ImageInput(
+                url: URL(fileURLWithPath: path),
+                applyExifOrientation: p.applyExif
+            )))
+        case .audio(let path):
+            parts.append(.audio(try BidirLMMetalEmbedder.AudioInput(url: URL(fileURLWithPath: path))))
+        }
     }
-    if let audPath = kv["audio"] {
-        parts.append(.audio(try BidirLMMetalEmbedder.AudioInput(url: URL(fileURLWithPath: audPath))))
-    }
-    if let text = kv["text"] {
-        parts.append(.text(text))
-    }
-    guard !parts.isEmpty else { usage() }
-    let res = try emb.embedMultimodal(parts, prompt: kv["prompt"], normalize: flags.contains("normalize"))
+    let res = try emb.embedMultimodal(parts, prompt: p.prompt, normalize: p.normalize)
     let out: [String: Any] = [
         "profile": emb.profile.summary,
         "recipe": emb.store.manifest.recipe,
+        "tower_quant": emb.store.manifest.resolvedTowerQuant,
         "seq_len": res.seqLen,
         "norm": res.norm,
         "vision_ms": res.visionMs,
@@ -182,17 +271,134 @@ private func runEmbed(_ c: CommonArgs, kv: [String: String], flags: Set<String>)
         "total_ms": res.totalMs,
         "embedding": res.embedding,
     ]
-    try writeJSON(out, to: c.out)
+    try writeJSON(out, to: p.out)
 }
 
-private func runGate(_ c: CommonArgs, kv: [String: String], flags: Set<String>) throws {
-    guard let manifestPath = kv["manifest"],
-          let repoRootPath = kv["repo-root"],
-          let outPath = c.out
-    else { usage() }
+private func runEmbedBatch(_ p: ParsedArgs) throws {
+    let emb = try makeEmbedder(p)
+
+    let inputData: Data
+    if let path = p.input, path != "-" {
+        inputData = try Data(contentsOf: URL(fileURLWithPath: path))
+    } else {
+        inputData = FileHandle.standardInput.readDataToEndOfFile()
+    }
+    guard let text = String(data: inputData, encoding: .utf8) else {
+        failArgs("`embed-batch` input is not valid UTF-8")
+    }
+
+    let outHandle: FileHandle
+    var shouldCloseOut = false
+    if let outPath = p.out {
+        let url = URL(fileURLWithPath: outPath)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: outPath, contents: nil)
+        outHandle = try FileHandle(forWritingTo: url)
+        shouldCloseOut = true
+    } else {
+        outHandle = FileHandle.standardOutput
+    }
+    defer {
+        if shouldCloseOut { try? outHandle.close() }
+    }
+
+    var pendingReqs = [BidirLMMetalEmbedder.EmbedRequest]()
+    var pendingIds = [Any?]()
+    pendingReqs.reserveCapacity(p.batchSize)
+    pendingIds.reserveCapacity(p.batchSize)
+
+    func flushBatch() throws {
+        guard !pendingReqs.isEmpty else { return }
+        let results = try emb.embedBatch(pendingReqs, normalize: p.normalize)
+        for (idx, res) in results.enumerated() {
+            var row: [String: Any] = [
+                "seq_len": res.seqLen,
+                "norm": res.norm,
+                "vision_ms": res.visionMs,
+                "audio_ms": res.audioMs,
+                "backbone_ms": res.backboneMs,
+                "total_ms": res.totalMs,
+                "embedding": res.embedding,
+            ]
+            if let idVal = pendingIds[idx] {
+                row["id"] = idVal
+            }
+            let lineData = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+            outHandle.write(lineData)
+            outHandle.write(Data("\n".utf8))
+        }
+        pendingReqs.removeAll(keepingCapacity: true)
+        pendingIds.removeAll(keepingCapacity: true)
+    }
+
+    let lines = text.split(whereSeparator: \.isNewline)
+    for (lineNo, rawLine) in lines.enumerated() {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { continue }
+        guard let obj = try JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any] else {
+            throw NSError(domain: "bidirlm-cli", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Line \(lineNo + 1) is not a JSON object"
+            ])
+        }
+
+        let prompt = obj["prompt"] as? String
+        var parts = [BidirLMMetalEmbedder.MultimodalPart]()
+        if let rawParts = obj["parts"] as? [[String: Any]] {
+            for part in rawParts {
+                guard let kind = part["type"] as? String else {
+                    throw NSError(domain: "bidirlm-cli", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: "Line \(lineNo + 1): part missing 'type'"
+                    ])
+                }
+                switch kind {
+                case "text":
+                    guard let s = part["text"] as? String else {
+                        throw NSError(domain: "bidirlm-cli", code: 2, userInfo: [NSLocalizedDescriptionKey: "Line \(lineNo + 1): text part missing 'text'"])
+                    }
+                    parts.append(.text(s))
+                case "image":
+                    guard let path = part["image"] as? String ?? part["path"] as? String else {
+                        throw NSError(domain: "bidirlm-cli", code: 2, userInfo: [NSLocalizedDescriptionKey: "Line \(lineNo + 1): image part missing 'image' or 'path'"])
+                    }
+                    parts.append(.image(try .init(url: URL(fileURLWithPath: path), applyExifOrientation: p.applyExif)))
+                case "audio":
+                    guard let path = part["audio"] as? String ?? part["path"] as? String else {
+                        throw NSError(domain: "bidirlm-cli", code: 2, userInfo: [NSLocalizedDescriptionKey: "Line \(lineNo + 1): audio part missing 'audio' or 'path'"])
+                    }
+                    parts.append(.audio(try .init(url: URL(fileURLWithPath: path))))
+                default:
+                    throw NSError(domain: "bidirlm-cli", code: 2, userInfo: [NSLocalizedDescriptionKey: "Line \(lineNo + 1): unknown part type '\(kind)'"])
+                }
+            }
+        } else {
+            if let imgPath = obj["image"] as? String {
+                parts.append(.image(try .init(url: URL(fileURLWithPath: imgPath), applyExifOrientation: p.applyExif)))
+            }
+            if let audPath = obj["audio"] as? String {
+                parts.append(.audio(try .init(url: URL(fileURLWithPath: audPath))))
+            }
+            if let t = obj["text"] as? String {
+                parts.append(.text(t))
+            }
+        }
+
+        pendingReqs.append(BidirLMMetalEmbedder.EmbedRequest(parts: parts, prompt: prompt))
+        pendingIds.append(obj["id"])
+        if pendingReqs.count >= p.batchSize {
+            try flushBatch()
+        }
+    }
+    try flushBatch()
+}
+
+private func runGate(_ p: ParsedArgs) throws {
+    guard let manifestPath = p.manifest,
+          let repoRootPath = p.repoRoot,
+          let outPath = p.out
+    else { failArgs("`gate` requires --manifest, --repo-root, and --out") }
 
     let wallStart = ContinuousClock.now
-    let emb = try makeEmbedder(c)
+    let emb = try makeEmbedder(p)
     let textOnlyScratchBytes = emb.arena.totalAllocatedBytes
     let initialVisScratch = emb.visionEncoder.allocatedScratchBytes
     let initialAudScratch = emb.audioEncoder.allocatedScratchBytes
@@ -204,7 +410,6 @@ private func runGate(_ c: CommonArgs, kv: [String: String], flags: Set<String>) 
     let audiosMap = manifest["audios"] as! [String: [String: Any]]
     let items = manifest["items"] as! [[String: Any]]
 
-    // Binary blob builder for float32 arrays (embeddings + optional tower tensors)
     var binData = Data()
     var binEntries = [String: [String: Any]]()
     func appendFloat32(_ key: String, shape: [Int], floats: [Float]) {
@@ -222,8 +427,7 @@ private func runGate(_ c: CommonArgs, kv: [String: String], flags: Set<String>) 
     // 1. Optional tower dumps (Vision + DeepStack + Audio)
     var visionBench = [String: [String: Any]]()
     var audioBench = [String: [String: Any]]()
-    let dumpTowers = flags.contains("dump-towers")
-    if dumpTowers {
+    if p.dumpTowers {
         for (name, rel) in imagesMap.sorted(by: { $0.key < $1.key }) {
             let imgIn = try BidirLMMetalEmbedder.ImageInput(url: repoRoot.appendingPathComponent(rel))
             _ = try emb.encodeImage(imgIn) // warm
@@ -270,22 +474,22 @@ private func runGate(_ c: CommonArgs, kv: [String: String], flags: Set<String>) 
             req = .text(item["text"] as! String, prompt: prompt)
         case "image":
             let rel = imagesMap[item["image"] as! String]!
-            req = .image(try .init(url: repoRoot.appendingPathComponent(rel)), prompt: prompt)
+            req = .image(try .init(url: repoRoot.appendingPathComponent(rel)))
         case "audio":
             let rel = audiosMap[item["audio"] as! String]!["path"] as! String
-            req = .audio(try .init(url: repoRoot.appendingPathComponent(rel)), prompt: prompt)
+            req = .audio(try .init(url: repoRoot.appendingPathComponent(rel)))
         case "mixed":
             let rawParts = item["parts"] as! [[String: Any]]
             var parts = [BidirLMMetalEmbedder.MultimodalPart]()
-            for p in rawParts {
-                switch p["type"] as! String {
+            for mp in rawParts {
+                switch mp["type"] as! String {
                 case "text":
-                    parts.append(.text(p["text"] as! String))
+                    parts.append(.text(mp["text"] as! String))
                 case "image":
-                    let rel = imagesMap[p["image"] as! String]!
+                    let rel = imagesMap[mp["image"] as! String]!
                     parts.append(.image(try .init(url: repoRoot.appendingPathComponent(rel))))
                 case "audio":
-                    let rel = audiosMap[p["audio"] as! String]!["path"] as! String
+                    let rel = audiosMap[mp["audio"] as! String]!["path"] as! String
                     parts.append(.audio(try .init(url: repoRoot.appendingPathComponent(rel))))
                 default: break
                 }
@@ -309,7 +513,6 @@ private func runGate(_ c: CommonArgs, kv: [String: String], flags: Set<String>) 
             "backbone_ms": res.backboneMs,
         ])
 
-        // Collect diverse subset (text + image + audio + mixed) for packed batch parity check
         if ["text_red", "text_long_500", "img_red_256", "aud_bass_80hz_2s", "mix_img_text", "mix_trimodal"].contains(iid) {
             requestsForBatch.append(req)
             batchIds.append(iid)
@@ -331,7 +534,7 @@ private func runGate(_ c: CommonArgs, kv: [String: String], flags: Set<String>) 
         minBatchCos = min(minBatchCos, cos)
     }
 
-    if let binPath = kv["out-bin"] {
+    if let binPath = p.outBin {
         let url = URL(fileURLWithPath: binPath)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try binData.write(to: url)
@@ -343,7 +546,10 @@ private func runGate(_ c: CommonArgs, kv: [String: String], flags: Set<String>) 
     let payload: [String: Any] = [
         "profile": emb.profile.summary,
         "recipe": emb.store.manifest.recipe,
+        "tower_quant": emb.store.manifest.resolvedTowerQuant,
         "mmap_ms": emb.store.loadSeconds * 1000.0,
+        "tokenizer_ms": emb.tokenizer.loadSeconds * 1000.0,
+        "pipeline_ms": emb.pipelines.loadSeconds * 1000.0,
         "init_ms": emb.initSeconds * 1000.0,
         "wall_total_s": wallSec,
         "memory_bytes": [
@@ -370,16 +576,14 @@ private func median(_ xs: [Double]) -> Double {
     return s[s.count / 2]
 }
 
-private func runBench(_ c: CommonArgs, kv: [String: String]) throws {
-    let emb = try makeEmbedder(c)
+private func runBench(_ p: ParsedArgs) throws {
+    let emb = try makeEmbedder(p)
     let textOnlyScratch = emb.arena.totalAllocatedBytes
 
-    // Text workloads: short (S~12), medium (S~110), long (S~550)
     let shortText = "An image with a red background."
     let medText = String(repeating: "Apple Silicon Metal 4 unified memory bidirectional omnimodal embedding benchmark. ", count: 8)
     let longText = String(repeating: "Apple Silicon Metal 4 unified memory bidirectional omnimodal embedding benchmark with variable length attention. ", count: 32)
 
-    // Warmup
     _ = try emb.embedText(shortText)
     _ = try emb.embedText(medText)
     _ = try emb.embedText(longText)
@@ -415,7 +619,6 @@ private func runBench(_ c: CommonArgs, kv: [String: String]) throws {
     results.append(try benchSingle("text_medium") { try emb.embedText(medText) })
     results.append(try benchSingle("text_long") { try emb.embedText(longText) })
 
-    // Packed batch text (16x medium texts in one command buffer!)
     let batchReqs = (0..<16).map { i in BidirLMMetalEmbedder.EmbedRequest.text("Query #\(i): " + medText) }
     _ = try emb.embedBatch(batchReqs)
     var batchWalls = [Double](), batchBb = [Double]()
@@ -436,7 +639,6 @@ private func runBench(_ c: CommonArgs, kv: [String: String]) throws {
         "emb_per_sec": 16_000.0 / max(batchP50, 0.001),
     ])
 
-    // Image benchmarks (if --image provided, plus synthetic 256 & 640x360 & 1280x736)
     let imgSizes: [(String, Int, Int)] = [("img_256x256", 256, 256), ("img_640x360", 640, 360), ("img_1280x736", 1280, 736)]
     for (lbl, w, h) in imgSizes {
         let rgb = [UInt8](repeating: 128, count: w * h * 3)
@@ -444,8 +646,13 @@ private func runBench(_ c: CommonArgs, kv: [String: String]) throws {
         _ = try emb.embedImage(inp)
         results.append(try benchSingle(lbl, iters: 5) { try emb.embedImage(inp) })
     }
+    for path in p.images {
+        let url = URL(fileURLWithPath: path)
+        let inp = try BidirLMMetalEmbedder.ImageInput(url: url, applyExifOrientation: p.applyExif)
+        _ = try emb.embedImage(inp)
+        results.append(try benchSingle("custom_image_\(url.lastPathComponent)", iters: 5) { try emb.embedImage(inp) })
+    }
 
-    // Audio benchmarks (2.0s & 5.2s & 9.5s at 16 kHz)
     for (lbl, dur) in [("audio_2s", 2.0), ("audio_5p2s", 5.2), ("audio_9p5s", 9.5)] {
         let n = Int(16_000.0 * dur)
         let wav = (0..<n).map { i in Float(sin(2.0 * Double.pi * 440.0 * Double(i) / 16_000.0)) }
@@ -453,12 +660,21 @@ private func runBench(_ c: CommonArgs, kv: [String: String]) throws {
         _ = try emb.embedAudio(inp)
         results.append(try benchSingle(lbl, iters: 5) { try emb.embedAudio(inp) })
     }
+    for path in p.audios {
+        let url = URL(fileURLWithPath: path)
+        let inp = try BidirLMMetalEmbedder.AudioInput(url: url)
+        _ = try emb.embedAudio(inp)
+        results.append(try benchSingle("custom_audio_\(url.lastPathComponent)", iters: 5) { try emb.embedAudio(inp) })
+    }
 
     let report: [String: Any] = [
         "profile": emb.profile.summary,
         "recipe": emb.store.manifest.recipe,
+        "tower_quant": emb.store.manifest.resolvedTowerQuant,
         "file_size_bytes": emb.store.fileSize,
         "mmap_ms": emb.store.loadSeconds * 1000.0,
+        "tokenizer_ms": emb.tokenizer.loadSeconds * 1000.0,
+        "pipeline_ms": emb.pipelines.loadSeconds * 1000.0,
         "init_ms": emb.initSeconds * 1000.0,
         "scratch_bytes": [
             "text_only_backbone": textOnlyScratch,
@@ -467,19 +683,21 @@ private func runBench(_ c: CommonArgs, kv: [String: String]) throws {
         ],
         "workloads": results,
     ]
-    try writeJSON(report, to: c.out)
+    try writeJSON(report, to: p.out)
 }
 
 do {
     let args = Array(CommandLine.arguments.dropFirst())
-    guard let cmd = args.first else { usage() }
-    let (common, kv, flags) = parseCommon(Array(args.dropFirst()))
+    guard let cmd = args.first else { usage(exitCode: 2) }
+    if cmd == "-h" || cmd == "--help" { usage(exitCode: 0) }
+    let parsed = parseArgs(command: cmd, args: Array(args.dropFirst()))
     switch cmd {
-    case "probe": try runProbe(common)
-    case "embed": try runEmbed(common, kv: kv, flags: flags)
-    case "gate":  try runGate(common, kv: kv, flags: flags)
-    case "bench": try runBench(common, kv: kv)
-    default: usage()
+    case "probe":       try runProbe(parsed)
+    case "embed":       try runEmbed(parsed)
+    case "embed-batch": try runEmbedBatch(parsed)
+    case "gate":        try runGate(parsed)
+    case "bench":       try runBench(parsed)
+    default:            usage(exitCode: 2)
     }
 } catch {
     fputs("ERROR: \(error)\n", stderr)
