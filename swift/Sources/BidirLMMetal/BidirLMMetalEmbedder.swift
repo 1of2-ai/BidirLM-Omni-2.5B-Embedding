@@ -492,8 +492,8 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
                 }
             }
 
-            let prep = BidirLMChatTemplate.prepare(parts: promptParts, prompt: req.prompt, tokenizer: tokenizer)
-            let (pt, ph, pw) = MRoPE.computePositions(inputIds: prep.inputIds, imageGridsTHW: prep.imageGridsTHW)
+            let prep = try BidirLMChatTemplate.prepare(parts: promptParts, prompt: req.prompt, tokenizer: tokenizer)
+            let (pt, ph, pw) = try MRoPE.computePositions(prepared: prep)
 
             let start = allIds.count
             let end = start + prep.seqLen
@@ -517,7 +517,7 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         }
 
         let S = allIds.count
-        let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: allPosT, posH: allPosH, posW: allPosW)
+        let (cos16, sin16) = try MRoPE.computeCosSinFloat16(posT: allPosT, posH: allPosH, posW: allPosW)
         let tiles = VarlenTileDesc.build(segments: segments, blockRows: 32)
 
         arena.ensureSeqCapacity(S)

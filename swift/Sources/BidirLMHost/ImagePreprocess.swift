@@ -5,6 +5,17 @@ import ImageIO
 /// Dynamic image geometry matching `Qwen2VLImageProcessor` (`patch=16, merge=2, factor=32`,
 /// `shortest_edge=65536`, `longest_edge=1048576`).
 public struct VisionGeometry: Sendable, Hashable, Codable {
+    public enum GeometryError: Error, LocalizedError, Equatable {
+        case invalidDimensions(width: Int, height: Int, factor: Int)
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidDimensions(let w, let h, let f):
+                return "VisionGeometry requires positive width/height divisible by \(f) (got \(w)x\(h))"
+            }
+        }
+    }
+
     public let width: Int
     public let height: Int
 
@@ -18,6 +29,14 @@ public struct VisionGeometry: Sendable, Hashable, Codable {
 
     public init(width: Int, height: Int) {
         precondition(width > 0 && height > 0 && width % Self.factor == 0 && height % Self.factor == 0)
+        self.width = width
+        self.height = height
+    }
+
+    public init(validatingWidth width: Int, height: Int) throws {
+        guard width > 0, height > 0, width % Self.factor == 0, height % Self.factor == 0 else {
+            throw GeometryError.invalidDimensions(width: width, height: height, factor: Self.factor)
+        }
         self.width = width
         self.height = height
     }
@@ -60,14 +79,17 @@ public struct VisionGeometry: Sendable, Hashable, Codable {
 /// Qwen3-VL merge-block-major patch packer (`[4*Gh*Gw, 1536]`), dynamic bilinear pos-embed
 /// interpolation (`fast_pos_embed_interpolate`), and 2D vision RoPE (`rot_pos_emb`).
 public enum ImagePreprocess {
-    public enum ImageError: Error, LocalizedError {
+    public enum ImageError: Error, LocalizedError, Equatable {
         case cannotLoadImage(String)
         case cannotExtractRGB
+        case invalidDimensions(width: Int, height: Int, byteCount: Int)
 
         public var errorDescription: String? {
             switch self {
             case .cannotLoadImage(let p): return "Failed to load image at \(p)"
             case .cannotExtractRGB: return "Failed to extract RGBA/RGB pixels from CGImage"
+            case .invalidDimensions(let w, let h, let n):
+                return "Invalid RGB image buffer: \(w)x\(h) requires \(w * h * 3) bytes, got \(n)"
             }
         }
     }
@@ -136,6 +158,7 @@ public enum ImagePreprocess {
         outWidth: Int,
         outHeight: Int
     ) -> [UInt8] {
+        precondition(inWidth > 0 && inHeight > 0 && outWidth > 0 && outHeight > 0)
         precondition(rgb.count == inWidth * inHeight * 3)
         let half: Int64 = 1 << 21
 
@@ -366,40 +389,97 @@ public enum ImagePreprocess {
     }
 
     /// Decode an image file (PNG/JPEG/WebP/HEIC) into interleaved uint8 RGB `(rgb, width, height)`.
-    public static func loadRGB(from url: URL) throws -> (rgb: [UInt8], width: Int, height: Int) {
+    ///
+    /// When `applyExifOrientation` is `true` (default), honors `kCGImagePropertyOrientation` so
+    /// rotated camera photos (JPEG/HEIC) embed upright. PNGs without EXIF tags take the direct path.
+    public static func loadRGB(
+        from url: URL,
+        applyExifOrientation: Bool = true
+    ) throws -> (rgb: [UInt8], width: Int, height: Int) {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
         else {
             throw ImageError.cannotLoadImage(url.path)
         }
-        return try extractRGB(from: cg)
+        var orientation: CGImagePropertyOrientation = .up
+        if applyExifOrientation,
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let rawVal = props[kCGImagePropertyOrientation] as? UInt32,
+           let parsed = CGImagePropertyOrientation(rawValue: rawVal) {
+            orientation = parsed
+        }
+        return try extractRGB(from: cg, orientation: orientation)
     }
 
-    /// Extract interleaved uint8 RGB pixels from any `CGImage`.
-    public static func extractRGB(from cgImage: CGImage) throws -> (rgb: [UInt8], width: Int, height: Int) {
-        let w = cgImage.width
-        let h = cgImage.height
-        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+    /// Extract interleaved uint8 RGB pixels from any `CGImage`, optionally applying EXIF orientation.
+    public static func extractRGB(
+        from cgImage: CGImage,
+        orientation: CGImagePropertyOrientation = .up
+    ) throws -> (rgb: [UInt8], width: Int, height: Int) {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0 && srcH > 0 else {
+            throw ImageError.invalidDimensions(width: srcW, height: srcH, byteCount: 0)
+        }
+
+        let swapAxes: Bool
+        switch orientation {
+        case .left, .leftMirrored, .right, .rightMirrored:
+            swapAxes = true
+        default:
+            swapAxes = false
+        }
+        let outW = swapAxes ? srcH : srcW
+        let outH = swapAxes ? srcW : srcH
+
+        var rgba = [UInt8](repeating: 0, count: outW * outH * 4)
         guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(
                 data: &rgba,
-                width: w,
-                height: h,
+                width: outW,
+                height: outH,
                 bitsPerComponent: 8,
-                bytesPerRow: w * 4,
+                bytesPerRow: outW * 4,
                 space: cs,
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
               )
         else {
             throw ImageError.cannotExtractRGB
         }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var rgb = [UInt8](repeating: 0, count: w * h * 3)
-        for i in 0..<(w * h) {
+
+        if orientation != .up {
+            let wf = CGFloat(srcW)
+            let hf = CGFloat(srcH)
+            let transform: CGAffineTransform
+            switch orientation {
+            case .up:
+                transform = .identity
+            case .upMirrored:
+                transform = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: wf, ty: 0)
+            case .down:
+                transform = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: wf, ty: hf)
+            case .downMirrored:
+                transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: hf)
+            case .leftMirrored:
+                transform = CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: hf, ty: wf)
+            case .right:
+                transform = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: wf)
+            case .rightMirrored:
+                transform = CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
+            case .left:
+                transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: hf, ty: 0)
+            }
+            ctx.concatenate(transform)
+            ctx.interpolationQuality = .none
+        }
+
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: srcW, height: srcH))
+        var rgb = [UInt8](repeating: 0, count: outW * outH * 3)
+        for i in 0..<(outW * outH) {
             rgb[i * 3] = rgba[i * 4]
             rgb[i * 3 + 1] = rgba[i * 4 + 1]
             rgb[i * 3 + 2] = rgba[i * 4 + 2]
         }
-        return (rgb, w, h)
+        return (rgb, outW, outH)
     }
 }

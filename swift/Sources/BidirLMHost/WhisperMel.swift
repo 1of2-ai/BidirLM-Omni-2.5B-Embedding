@@ -12,17 +12,21 @@ public enum WhisperMel {
     public static let nFreqBins = nFFT / 2 + 1 // 201
     public static let nMels = 128
     public static let convChunkFrames = 200 // n_window * 2 = 200 (2.0s)
-    public static let attnWindowChunks = 2  // n_window_infer / (n_window * 2) = 400 / 200 = 2
 
-    public enum AudioError: Error, LocalizedError {
+    public enum AudioError: Error, LocalizedError, Equatable {
         case cannotLoadAudio(String)
         case resampleFailed(String)
+        case invalidSampleRate(Int)
+        case invalidMelShape(melCount: Int, numFrames: Int)
         case emptyAudio
 
         public var errorDescription: String? {
             switch self {
             case .cannotLoadAudio(let msg): return "Failed to load audio: \(msg)"
             case .resampleFailed(let msg): return "Failed to resample audio to 16 kHz: \(msg)"
+            case .invalidSampleRate(let sr): return "Sample rate must be positive (got \(sr))"
+            case .invalidMelShape(let count, let frames):
+                return "Invalid log-mel buffer: expected \(nMels * frames) elements for numFrames=\(frames), got \(count)"
             case .emptyAudio: return "Audio waveform is empty"
             }
         }
@@ -38,13 +42,10 @@ public enum WhisperMel {
     }
 
     /// Exact number of output audio tokens produced by `BidirLMOmniAudioEncoder` for `melFrames` input frames.
-    /// Note: upstream computes `aftercnn_lens = _get_feat_extract_output_lengths(feature_lens)` for `cu_seqlens`,
-    /// while chunks are split at 200 frames (`25` tokens per full chunk + `featExtractOutputLength(rem)` for tail)!
-    /// Both match `chunks` because `200 -> 100 -> 50 -> 25`, and `featExtractOutputLength(200*k + r) == 25*k + featExtractOutputLength(r)`!
     @inline(__always)
     public static func numAudioTokens(melFrames: Int) -> Int {
+        guard melFrames > 0 else { return 0 }
         let nChunks = (melFrames + convChunkFrames - 1) / convChunkFrames
-        guard nChunks > 0 else { return 0 }
         let rem = melFrames % convChunkFrames
         if rem == 0 {
             return nChunks * featExtractOutputLength(convChunkFrames)
@@ -53,8 +54,8 @@ public enum WhisperMel {
     }
 
     /// Chunk lengths `[chunk_0, ..., chunk_{C-1}]` (each in `1...200`) and post-CNN valid lengths per chunk.
-    public static func chunkLayout(melFrames: Int) -> (chunkFrames: [Int], afterCnnPerChunk: [Int], maxAfterCnn: Int, totalTokens: Int, windowStarts: [Int]) {
-        precondition(melFrames > 0)
+    public static func chunkLayout(melFrames: Int) throws -> (chunkFrames: [Int], afterCnnPerChunk: [Int], maxAfterCnn: Int, totalTokens: Int) {
+        guard melFrames > 0 else { throw AudioError.emptyAudio }
         let nChunks = (melFrames + convChunkFrames - 1) / convChunkFrames
         var frames = [Int](repeating: convChunkFrames, count: nChunks)
         let rem = melFrames % convChunkFrames
@@ -64,21 +65,10 @@ public enum WhisperMel {
         let after = frames.map { featExtractOutputLength($0) }
         let maxAfter = after.max() ?? 0
         let totalTokens = after.reduce(0, +)
-
-        // Exact mirror of `modeling_bidirlm_omni.py` lines 355-362:
-        // window_aftercnn = padded_mask_after_cnn.shape[-1] * (n_window_infer // (n_window * 2))
-        let winSize = max(1, maxAfter * attnWindowChunks)
-        var starts = [0]
-        var remaining = totalTokens
-        while remaining > 0 {
-            let take = min(remaining, winSize)
-            starts.append(starts.last! + take)
-            remaining -= take
-        }
-        return (frames, after, maxAfter, totalTokens, starts)
+        return (frames, after, maxAfter, totalTokens)
     }
 
-    // Precomputed static DFT basis + Slaney mel filterbank (computed once in Float64, stored in Float32 for cblas_sgemm)
+    // Precomputed static DFT basis + Slaney mel filterbank (computed once in Float64, stored in Float32 for vDSP_mmul)
     private struct Tables: Sendable {
         let hann: [Float]          // [400]
         let cosBasis: [Float]      // [201 * 400] row-major (freq x time)
@@ -93,7 +83,7 @@ public enum WhisperMel {
             hann[n] = Float(0.5 * (1.0 - cos(2.0 * Double.pi * Double(n) / Double(nFFT))))
         }
 
-        // 2. Exact 400-point DFT cos/sin basis [201, 400] with Hann window pre-multiplied!
+        // 2. Exact 400-point DFT cos/sin basis [201, 400] with Hann window pre-multiplied
         var cosBasis = [Float](repeating: 0, count: nFreqBins * nFFT)
         var sinBasis = [Float](repeating: 0, count: nFreqBins * nFFT)
         let twoPiOverN = 2.0 * Double.pi / Double(nFFT)
@@ -133,7 +123,6 @@ public enum WhisperMel {
             fftFreqs[k] = (Double(sampleRate) / 2.0) * Double(k) / Double(nFreqBins - 1)
         }
 
-        // melFiltersT: [128, 201] row-major
         var melFiltersT = [Float](repeating: 0, count: nMels * nFreqBins)
         for m in 0..<nMels {
             let fLeft = filterFreqs[m]
@@ -164,7 +153,6 @@ public enum WhisperMel {
         let paddedLen = L + 2 * pad
         var padded = [Float](repeating: 0, count: paddedLen)
 
-        // Exact PyTorch reflect padding for 1D tensor of length L
         @inline(__always)
         func reflectIndex(_ idx: Int) -> Int {
             if L == 1 { return 0 }
@@ -185,11 +173,9 @@ public enum WhisperMel {
             padded[pad + L + i] = samples16k[reflectIndex(L + i)]
         }
 
-        // torch.stft produces (L / hop) + 1 frames, then Whisper drops the last frame -> T = L / hop (min 1)
         let totalStftFrames = (paddedLen - nFFT) / hopLength + 1
         let T = max(1, totalStftFrames - 1)
 
-        // Assemble frames matrix X [nFFT=400, T] row-major (row = sample in frame, col = frame index)
         var framesMat = [Float](repeating: 0, count: nFFT * T)
         padded.withUnsafeBufferPointer { pPtr in
             framesMat.withUnsafeMutableBufferPointer { fPtr in
@@ -202,9 +188,6 @@ public enum WhisperMel {
             }
         }
 
-        // Exact 400-pt windowed DFT via Accelerate vDSP_mmul (zero deprecation warnings):
-        // Re [201, T] = cosBasis [201, 400] @ framesMat [400, T]
-        // Im [201, T] = sinBasis [201, 400] @ framesMat [400, T]
         var re = [Float](repeating: 0, count: nFreqBins * T)
         var im = [Float](repeating: 0, count: nFreqBins * T)
         let tab = Self.tables
@@ -221,7 +204,6 @@ public enum WhisperMel {
             vDSP_Length(nFreqBins), vDSP_Length(T), vDSP_Length(nFFT)
         )
 
-        // Power spectrum |X|^2 = Re^2 + Im^2 [201, T]
         var power = [Float](repeating: 0, count: nFreqBins * T)
         let nElem = vDSP_Length(nFreqBins * T)
         vDSP_vsq(re, 1, &power, 1, nElem)
@@ -229,7 +211,6 @@ public enum WhisperMel {
         vDSP_vsq(im, 1, &imSq, 1, nElem)
         vDSP_vadd(power, 1, imSq, 1, &power, 1, nElem)
 
-        // Mel projection: mel [128, T] = melFiltersT [128, 201] @ power [201, T]
         var mel = [Float](repeating: 0, count: nMels * T)
         vDSP_mmul(
             tab.melFiltersT, 1,
@@ -238,7 +219,6 @@ public enum WhisperMel {
             vDSP_Length(nMels), vDSP_Length(T), vDSP_Length(nFreqBins)
         )
 
-        // log10(max(mel, 1e-10)), dynamic range clamp (max - 8.0), scale (x + 4.0) / 4.0
         var maxVal: Float = -Float.greatestFiniteMagnitude
         let totalMel = nMels * T
         for i in 0..<totalMel {
@@ -253,10 +233,20 @@ public enum WhisperMel {
         return (mel, T)
     }
 
-    /// Pack `[128, T]` mel spectrogram into chunked `[numChunks, 128, 200]` Float16 (zero-padded tail chunk)
-    /// matching `BidirLMOmniAudioEncoder.forward` lines 328-335!
-    public static func packChunksFP16(mel: [Float], numFrames: Int) -> (chunksFP16: [Float16], numChunks: Int, chunkFrames: [Int], afterCnnPerChunk: [Int], maxAfterCnn: Int, totalTokens: Int, windowStarts: [Int]) {
-        let layout = chunkLayout(melFrames: numFrames)
+    /// Pack `[128, T]` mel spectrogram into chunked `[numChunks, 128, maxChunkFrames]` Float16 (zero-padded tail chunk)
+    /// matching `BidirLMOmniAudioEncoder.forward`.
+    public static func packChunksFP16(mel: [Float], numFrames: Int) throws -> (
+        chunksFP16: [Float16],
+        numChunks: Int,
+        chunkFrames: [Int],
+        afterCnnPerChunk: [Int],
+        maxAfterCnn: Int,
+        totalTokens: Int
+    ) {
+        guard numFrames > 0, mel.count == nMels * numFrames else {
+            throw AudioError.invalidMelShape(melCount: mel.count, numFrames: numFrames)
+        }
+        let layout = try chunkLayout(melFrames: numFrames)
         let nChunks = layout.chunkFrames.count
         let maxChunkFrames = layout.chunkFrames.max() ?? 0
         var out = [Float16](repeating: 0, count: nChunks * nMels * maxChunkFrames)
@@ -273,12 +263,13 @@ public enum WhisperMel {
             }
             frameOffset += cLen
         }
-        return (out, nChunks, layout.chunkFrames, layout.afterCnnPerChunk, layout.maxAfterCnn, layout.totalTokens, layout.windowStarts)
+        return (out, nChunks, layout.chunkFrames, layout.afterCnnPerChunk, layout.maxAfterCnn, layout.totalTokens)
     }
 
-    /// Load mono 16 kHz Float32 samples from any audio file (WAV/M4A/MP3/FLAC/AIFF), resampling if needed.
+    /// Load mono 16 kHz Float32 samples from any audio file (WAV/M4A/MP3/FLAC/AIFF), reading the
+    /// complete stream in chunks so VBR/compressed or long files never truncate.
     public static func loadAudio16k(from url: URL) throws -> [Float] {
-        // Fast exact PCM16 WAV path when file is already 16 kHz mono PCM16 (bit-exact with Python wave!)
+        // Fast exact PCM16 WAV path when file is already 16 kHz mono PCM16 (bit-exact with Python wave)
         if let fast = tryFastLoadPCM16WAV16k(url: url) {
             return fast
         }
@@ -290,36 +281,61 @@ public enum WhisperMel {
         }
 
         let srcFmt = file.processingFormat
-        let srcFrames = AVAudioFrameCount(file.length)
-        guard srcFrames > 0 else { throw AudioError.emptyAudio }
-
-        guard let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: srcFrames) else {
-            throw AudioError.cannotLoadAudio("Failed to allocate PCM buffer")
-        }
-        try file.read(into: srcBuf)
-
-        // Mix down to mono float32 at source sample rate
-        let n = Int(srcBuf.frameLength)
-        guard let chData = srcBuf.floatChannelData else {
-            throw AudioError.cannotLoadAudio("Non-float processing format")
-        }
         let chCount = Int(srcFmt.channelCount)
-        var mono = [Float](repeating: 0, count: n)
-        if chCount == 1 {
-            memcpy(&mono, chData[0], n * MemoryLayout<Float>.size)
-        } else {
-            let inv = 1.0 / Float(chCount)
-            for c in 0..<chCount {
-                let ptr = chData[c]
-                for i in 0..<n { mono[i] += ptr[i] * inv }
+        guard chCount > 0 else { throw AudioError.cannotLoadAudio("Zero audio channels") }
+
+        let chunkCap: AVAudioFrameCount = 65_536
+        guard let chunkBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: chunkCap) else {
+            throw AudioError.cannotLoadAudio("Failed to allocate PCM read buffer")
+        }
+
+        var mono = [Float]()
+        if file.length > 0 {
+            mono.reserveCapacity(Int(min(file.length, 16_000 * 600)))
+        }
+        let invCh = 1.0 / Float(chCount)
+
+        while true {
+            chunkBuf.frameLength = 0
+            do {
+                try file.read(into: chunkBuf, frameCount: chunkCap)
+            } catch {
+                // AVAudioFile may signal EOF via an error once framePosition reaches length on some codecs
+                if !mono.isEmpty && file.framePosition >= file.length {
+                    break
+                }
+                throw AudioError.cannotLoadAudio("\(url.path): \(error.localizedDescription)")
+            }
+            let n = Int(chunkBuf.frameLength)
+            if n == 0 { break }
+            guard let chData = chunkBuf.floatChannelData else {
+                throw AudioError.cannotLoadAudio("Non-float processing format")
+            }
+            let startIdx = mono.count
+            mono.append(contentsOf: repeatElement(0, count: n))
+            if chCount == 1 {
+                mono.withUnsafeMutableBufferPointer { dst in
+                    _ = memcpy(dst.baseAddress!.advanced(by: startIdx), chData[0], n * MemoryLayout<Float>.size)
+                }
+            } else {
+                for c in 0..<chCount {
+                    let ptr = chData[c]
+                    for i in 0..<n {
+                        mono[startIdx + i] += ptr[i] * invCh
+                    }
+                }
             }
         }
+
+        guard !mono.isEmpty else { throw AudioError.emptyAudio }
         return try resampleTo16k(samples: mono, sampleRate: Int(srcFmt.sampleRate.rounded()))
     }
 
-    /// Resample mono Float32 samples from `sampleRate` to 16 kHz using `AVAudioConverter` (high quality).
+    /// Resample mono Float32 samples from `sampleRate` to 16 kHz using `AVAudioConverter` (streaming loop
+    /// until `.endOfStream`, preventing truncation on long clips while trimming resampler tail to match `librosa`).
     public static func resampleTo16k(samples: [Float], sampleRate: Int) throws -> [Float] {
         guard !samples.isEmpty else { throw AudioError.emptyAudio }
+        guard sampleRate > 0 else { throw AudioError.invalidSampleRate(sampleRate) }
         if sampleRate == Self.sampleRate {
             return samples
         }
@@ -332,36 +348,65 @@ public enum WhisperMel {
         converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
         converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
 
-        let inCount = AVAudioFrameCount(samples.count)
-        guard let inBuf = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: inCount) else {
-            throw AudioError.resampleFailed("Failed to allocate input buffer")
-        }
-        inBuf.frameLength = inCount
-        memcpy(inBuf.floatChannelData![0], samples, samples.count * MemoryLayout<Float>.size)
-
-        let expectedOut = Int(round(Double(samples.count) * Double(Self.sampleRate) / Double(sampleRate)))
-        let outCap = AVAudioFrameCount(expectedOut + 1024)
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: outCap) else {
-            throw AudioError.resampleFailed("Failed to allocate output buffer")
+        let inChunkSize = 65_536
+        let outChunkCap: AVAudioFrameCount = 65_536
+        guard let inBuf = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: AVAudioFrameCount(inChunkSize)),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: outChunkCap)
+        else {
+            throw AudioError.resampleFailed("Failed to allocate resampler buffers")
         }
 
-        nonisolated(unsafe) var provided = false
-        var convError: NSError?
-        converter.convert(to: outBuf, error: &convError) { _, outStatus in
-            if provided {
-                outStatus.pointee = .endOfStream
-                return nil
+        let expectedOut = max(1, Int(round(Double(samples.count) * Double(Self.sampleRate) / Double(sampleRate))))
+        var result = [Float]()
+        result.reserveCapacity(expectedOut + 1024)
+
+        nonisolated(unsafe) var inputOffset = 0
+        let totalIn = samples.count
+
+        while true {
+            outBuf.frameLength = 0
+            var convError: NSError?
+            let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+                if inputOffset >= totalIn {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                let take = min(inChunkSize, totalIn - inputOffset)
+                inBuf.frameLength = AVAudioFrameCount(take)
+                samples.withUnsafeBufferPointer { src in
+                    _ = memcpy(
+                        inBuf.floatChannelData![0],
+                        src.baseAddress!.advanced(by: inputOffset),
+                        take * MemoryLayout<Float>.size
+                    )
+                }
+                inputOffset += take
+                outStatus.pointee = .haveData
+                return inBuf
             }
-            provided = true
-            outStatus.pointee = .haveData
-            return inBuf
+            if let convError {
+                throw AudioError.resampleFailed(convError.localizedDescription)
+            }
+            let produced = Int(outBuf.frameLength)
+            if produced > 0 {
+                let dstStart = result.count
+                result.append(contentsOf: repeatElement(0, count: produced))
+                result.withUnsafeMutableBufferPointer { dst in
+                    _ = memcpy(dst.baseAddress!.advanced(by: dstStart), outBuf.floatChannelData![0], produced * MemoryLayout<Float>.size)
+                }
+            }
+            if status == .endOfStream || status == .error {
+                break
+            }
+            if produced == 0 && inputOffset >= totalIn {
+                break
+            }
         }
-        if let convError {
-            throw AudioError.resampleFailed(convError.localizedDescription)
+
+        guard !result.isEmpty else { throw AudioError.resampleFailed("Converter produced zero samples") }
+        if result.count > expectedOut {
+            result.removeSubrange(expectedOut..<result.count)
         }
-        let outCount = min(Int(outBuf.frameLength), max(1, expectedOut))
-        var result = [Float](repeating: 0, count: outCount)
-        memcpy(&result, outBuf.floatChannelData![0], outCount * MemoryLayout<Float>.size)
         return result
     }
 

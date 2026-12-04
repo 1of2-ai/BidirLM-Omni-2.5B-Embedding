@@ -207,7 +207,7 @@ public final class MetalAudioEncoder: @unchecked Sendable {
 
     /// Encode pre-extracted Whisper 128-bin log-mel `[128, numFrames]` Float32 into GPU-resident `[numTokens, 2048]` FP16.
     public func encodeLogMel(mel: [Float], numFrames: Int) throws -> EncodedAudioBuffer {
-        let packed = WhisperMel.packChunksFP16(mel: mel, numFrames: numFrames)
+        let packed = try WhisperMel.packChunksFP16(mel: mel, numFrames: numFrames)
         let nChunks = packed.numChunks
         let maxChunkFrames = packed.chunkFrames.max() ?? 1
         let T = packed.totalTokens
