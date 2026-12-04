@@ -14,7 +14,21 @@ public struct EncodedImageBuffer: @unchecked Sendable {
     public var gridTHW: (Int, Int, Int) { geometry.gridTHW }
 }
 
-/// Bare-metal 24-block Qwen3-VL Vision Encoder running inside a single `MTLCommandBuffer`:
+/// GPU-resident encoded video embeddings `[numTokens, 2048]` FP16 + 2 DeepStack feature buffers
+/// (tapped after ViT blocks 8 and 16), reusable across multiple queries with zero CPU readback.
+public struct EncodedVideoBuffer: @unchecked Sendable {
+    public let buffer: MTLBuffer
+    public let deepstack0: MTLBuffer
+    public let deepstack1: MTLBuffer
+    public let geometry: VideoGeometry
+    public let sliceTimestamps: [Double]
+    public let gpuMs: Double
+    public var numTokens: Int { geometry.numTokens }
+    public var gridTHW: (Int, Int, Int) { geometry.gridTHW }
+}
+
+/// Bare-metal 24-block Qwen3-VL Vision Encoder running inside a single `MTLCommandBuffer`
+/// (supporting both single images and multi-frame videos with temporal patch size 2):
 ///   - Lazy scratch allocation (`0 MiB` for text/audio-only workloads) + `releaseScratch()`
 ///   - Dual-dtype support: transparently runs both `int8_g32` and `fp16` tower weight archives
 ///   - Dynamic arbitrary `(H, W)` via `VisionGeometry.smartResize` (multiples of 32)
@@ -46,12 +60,15 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         public let fc2B: Int
     }
 
-    /// Pure CPU-prepared image preprocessing data (computed outside the GPU lock).
+    /// Pure CPU-prepared image or multi-frame video preprocessing data (computed outside the GPU lock).
     internal struct PreparedCPU: Sendable {
-        let rgb: [UInt8]
+        let frames: [[UInt8]]
         let width: Int
         let height: Int
         let geometry: VisionGeometry
+        let videoGeometry: VideoGeometry?
+        let temporalSlices: Int
+        let sliceTimestamps: [Double]
         let hTab: ImagePreprocess.CoeffTable
         let vTab: ImagePreprocess.CoeffTable
         let biIdx: [Int32]
@@ -59,6 +76,11 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         let rotCos: [Float]
         let rotSin: [Float]
         let tiles: [VarlenTileDesc]
+
+        var isVideo: Bool { videoGeometry != nil }
+        var numPatches: Int { temporalSlices * geometry.numPatches }
+        var numTokens: Int { temporalSlices * geometry.numTokens }
+        var gridTHW: (Int, Int, Int) { (temporalSlices, geometry.patchH, geometry.patchW) }
     }
 
     private let device: MTLDevice
@@ -211,7 +233,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         cachedVKsize = 0
     }
 
-    /// Pure CPU preparation (safe to run outside the embedder GPU lock).
+    /// Pure CPU preparation for a single image (safe to run outside the embedder GPU lock).
     internal static func prepareCPU(
         rgb: [UInt8],
         width: Int,
@@ -228,7 +250,62 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         let hTab = ImagePreprocess.precomputeCoeffs(inSize: width, outSize: geom.width)
         let vTab = ImagePreprocess.precomputeCoeffs(inSize: height, outSize: geom.height)
         return PreparedCPU(
-            rgb: rgb, width: width, height: height, geometry: geom,
+            frames: [rgb], width: width, height: height, geometry: geom,
+            videoGeometry: nil, temporalSlices: 1, sliceTimestamps: [],
+            hTab: hTab, vTab: vTab, biIdx: biIdx, biW: biW,
+            rotCos: rotCos, rotSin: rotSin, tiles: tiles
+        )
+    }
+
+    /// Pure CPU preparation for a multi-frame video (`temporal_patch_size = 2`, per-slice Varlen attention).
+    internal static func prepareVideoCPU(
+        framesRGB: [[UInt8]],
+        width: Int,
+        height: Int,
+        sliceTimestamps: [Double],
+        geometry explicitGeometry: VideoGeometry? = nil,
+        maxPixels: Int? = nil
+    ) throws -> PreparedCPU {
+        guard framesRGB.count >= VideoGeometry.temporalPatchSize else {
+            throw VideoPreprocess.VideoError.invalidFrameCount(framesRGB.count)
+        }
+        let expectedBytes = width * height * 3
+        guard width > 0, height > 0 else {
+            throw ImagePreprocess.ImageError.invalidDimensions(width: width, height: height, byteCount: expectedBytes)
+        }
+        for (i, f) in framesRGB.enumerated() where f.count != expectedBytes {
+            throw VideoPreprocess.VideoError.inconsistentFrameDimensions(
+                expectedWidth: width, expectedHeight: height, frameIndex: i, gotBytes: f.count
+            )
+        }
+        let vGeom: VideoGeometry
+        if let g = explicitGeometry {
+            guard g.numFrames == framesRGB.count else {
+                throw VideoPreprocess.VideoError.invalidFrameCount(framesRGB.count)
+            }
+            vGeom = g
+        } else {
+            vGeom = try VideoGeometry.smartResize(
+                numFrames: framesRGB.count,
+                width: width,
+                height: height,
+                maxPixels: maxPixels ?? VideoGeometry.defaultMaxPixels
+            )
+        }
+        guard sliceTimestamps.count == vGeom.temporalSlices else {
+            throw VideoPreprocess.VideoError.invalidTimestamps(expected: vGeom.temporalSlices, got: sliceTimestamps.count)
+        }
+        let fGeom = vGeom.frameGeometry
+        let (biIdx, biW) = VideoPreprocess.bilinearPosEmbedTables(geometry: vGeom)
+        let (rotCos, rotSin) = VideoPreprocess.visionRotaryCosSin(geometry: vGeom)
+        let slicePatches = vGeom.patchesPerSlice
+        let segments = (0..<vGeom.temporalSlices).map { t in (t * slicePatches, (t + 1) * slicePatches) }
+        let tiles = VarlenTileDesc.build(segments: segments, blockRows: 32)
+        let hTab = ImagePreprocess.precomputeCoeffs(inSize: width, outSize: fGeom.width)
+        let vTab = ImagePreprocess.precomputeCoeffs(inSize: height, outSize: fGeom.height)
+        return PreparedCPU(
+            frames: framesRGB, width: width, height: height, geometry: fGeom,
+            videoGeometry: vGeom, temporalSlices: vGeom.temporalSlices, sliceTimestamps: sliceTimestamps,
             hTab: hTab, vTab: vTab, biIdx: biIdx, biW: biW,
             rotCos: rotCos, rotSin: rotSin, tiles: tiles
         )
@@ -325,9 +402,22 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             cachedVKsize = prep.vTab.ksize
             cachedVKey = (prep.height, geom.height)
         }
-        let rgbB = try ensureShared(&rgbBuf, bytes: prep.rgb.count, label: "vision.rgb")
-        memcpy(rgbB.contents(), prep.rgb, prep.rgb.count)
+        let rgbB = try ensureShared(&rgbBuf, bytes: prep.frames[0].count, label: "vision.rgb")
+        memcpy(rgbB.contents(), prep.frames[0], prep.frames[0].count)
         return (rgbB, hXminBuf!, hCntBuf!, hCoeffBuf!, vXminBuf!, vCntBuf!, vCoeffBuf!, biIdxBuf!, biWBuf!, rotCosBuf!, rotSinBuf!, tileDescBuf!)
+    }
+
+    private func makePackedFramesShared(_ frames: [[UInt8]], label: String) throws -> (buffer: MTLBuffer, frameStride: Int) {
+        let frameBytes = frames.first?.count ?? 0
+        let totalBytes = max(1, frames.count * frameBytes)
+        let buf = try MetalPipelineLibrary.makeBufferChecked(
+            device: device, length: totalBytes, options: .storageModeShared, label: label
+        )
+        let dst = buf.contents()
+        for (i, frame) in frames.enumerated() where frameBytes > 0 {
+            _ = memcpy(dst.advanced(by: i * frameBytes), frame, frameBytes)
+        }
+        return (buf, frameBytes)
     }
 
     @inline(__always)
@@ -354,7 +444,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         biasOff: Int,
         resid: MTLBuffer, residOff: Int = 0,
         outFP32: MTLBuffer,
-        outFP16: MTLBuffer,
+        outFP16: MTLBuffer, outFP16Off: Int = 0,
         M: Int, N: Int, K: Int, mode: UInt32
     ) throws {
         let W = store.buffer
@@ -369,7 +459,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             enc.setBuffer(W, offset: biasOff, index: 2)
             enc.setBuffer(resid, offset: residOff, index: 3)
             enc.setBuffer(outFP32, offset: 0, index: 4)
-            enc.setBuffer(outFP16, offset: 0, index: 5)
+            enc.setBuffer(outFP16, offset: outFP16Off, index: 5)
             enc.setBytes(&gp, length: MemoryLayout<GemmParams>.size, index: 6)
             enc.dispatchThreadgroups(
                 MTLSize(width: (N + 63) / 64, height: (M + bm - 1) / bm, depth: 1),
@@ -384,7 +474,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             enc.setBuffer(W, offset: biasOff, index: 3)
             enc.setBuffer(resid, offset: residOff, index: 4)
             enc.setBuffer(outFP32, offset: 0, index: 5)
-            enc.setBuffer(outFP16, offset: 0, index: 6)
+            enc.setBuffer(outFP16, offset: outFP16Off, index: 6)
             enc.setBytes(&gp, length: MemoryLayout<GemmParams>.size, index: 7)
             enc.dispatchThreadgroups(
                 MTLSize(width: (N + 63) / 64, height: (M + bm - 1) / bm, depth: 1),
@@ -423,7 +513,8 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         numTiles: Int,
         outBuf: MTLBuffer,
         ds0Buf: MTLBuffer,
-        ds1Buf: MTLBuffer
+        ds1Buf: MTLBuffer,
+        outByteOffset: Int = 0
     ) throws {
         let W = store.buffer
         let patches = patchesBuf!
@@ -538,7 +629,8 @@ public final class MetalVisionEncoder: @unchecked Sendable {
                 )
                 try dispatchLinear(
                     enc: enc, A: mlp16, weight: dsM.fc2W, biasOff: dsM.fc2B,
-                    resid: x32, outFP32: x32, outFP16: dsOuts[dsIdx], M: numTokens, N: 2048, K: 4096, mode: 4
+                    resid: x32, outFP32: x32, outFP16: dsOuts[dsIdx], outFP16Off: outByteOffset,
+                    M: numTokens, N: 2048, K: 4096, mode: 4
                 )
             }
         }
@@ -558,8 +650,83 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         )
         try dispatchLinear(
             enc: enc, A: mlp16, weight: merger.fc2W, biasOff: merger.fc2B,
-            resid: x32, outFP32: x32, outFP16: outBuf, M: numTokens, N: 2048, K: 4096, mode: 4
+            resid: x32, outFP32: x32, outFP16: outBuf, outFP16Off: outByteOffset,
+            M: numTokens, N: 2048, K: 4096, mode: 4
         )
+    }
+
+    private func encodeBicubicItemSlices(
+        enc: MTLComputeCommandEncoder,
+        prep: PreparedCPU,
+        sliceRange: Range<Int>,
+        basePatchOffset: Int,
+        rgbBuf: MTLBuffer,
+        frameStride: Int,
+        hXminB: MTLBuffer, hCntB: MTLBuffer, hCoeffB: MTLBuffer,
+        vXminB: MTLBuffer, vCntB: MTLBuffer, vCoeffB: MTLBuffer,
+        psoBicubicH: MTLComputePipelineState,
+        psoBicubicV: MTLComputePipelineState
+    ) {
+        let geom = prep.geometry
+        let outW = geom.width
+        let outH = geom.height
+        let slicePatches = geom.numPatches
+
+        func dispatchSingleFrame(frameIdx: Int, patchOffset: Int, temporalSlot: UInt32) {
+            var hp = BicubicPassParams(
+                inSize: UInt32(prep.width), outSize: UInt32(outW), otherDim: UInt32(prep.height),
+                ksize: UInt32(prep.hTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH)
+            )
+            enc.setComputePipelineState(psoBicubicH)
+            enc.setBuffer(rgbBuf, offset: frameIdx * frameStride, index: 0)
+            enc.setBuffer(hXminB, offset: 0, index: 1)
+            enc.setBuffer(hCntB, offset: 0, index: 2)
+            enc.setBuffer(hCoeffB, offset: 0, index: 3)
+            enc.setBuffer(horizBuf!, offset: 0, index: 4)
+            enc.setBytes(&hp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
+            enc.dispatchThreads(
+                MTLSize(width: outW, height: prep.height, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+            )
+
+            var vp = BicubicPassParams(
+                inSize: UInt32(prep.height), outSize: UInt32(outH), otherDim: UInt32(outW),
+                ksize: UInt32(prep.vTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH),
+                patchOffset: UInt32(patchOffset), temporalSlot: temporalSlot
+            )
+            enc.setComputePipelineState(psoBicubicV)
+            enc.setBuffer(horizBuf!, offset: 0, index: 0)
+            enc.setBuffer(vXminB, offset: 0, index: 1)
+            enc.setBuffer(vCntB, offset: 0, index: 2)
+            enc.setBuffer(vCoeffB, offset: 0, index: 3)
+            enc.setBuffer(patchesBuf!, offset: 0, index: 4)
+            enc.setBytes(&vp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
+            enc.dispatchThreads(
+                MTLSize(width: outW, height: outH, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+            )
+        }
+
+        if !prep.isVideo {
+            dispatchSingleFrame(frameIdx: 0, patchOffset: basePatchOffset, temporalSlot: 2)
+            return
+        }
+
+        for (localSliceIdx, t) in sliceRange.enumerated() {
+            let patchOff = basePatchOffset + localSliceIdx * slicePatches
+            let f0 = min(t * 2, prep.frames.count - 1)
+            let f1 = min(t * 2 + 1, prep.frames.count - 1)
+            if f0 == f1 {
+                dispatchSingleFrame(frameIdx: f0, patchOffset: patchOff, temporalSlot: 2)
+            } else {
+                dispatchSingleFrame(frameIdx: f0, patchOffset: patchOff, temporalSlot: 0)
+                dispatchSingleFrame(frameIdx: f1, patchOffset: patchOff, temporalSlot: 1)
+            }
+        }
+    }
+
+    private var maxBatchPatches: Int {
+        profile.workingSetGiB <= 16.0 ? 4096 : 8192
     }
 
     /// Encode prepared image into a newly submitted (non-blocking) `MTLCommandBuffer` on `queue`.
@@ -568,11 +735,11 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         prepared prep: PreparedCPU,
         useDedicatedStaging: Bool = false
     ) throws -> (commandBuffer: MTLCommandBuffer, outBuf: MTLBuffer, ds0Buf: MTLBuffer, ds1Buf: MTLBuffer) {
+        precondition(!prep.isVideo, "Use enqueueEncodeChunkedVideo for multi-frame videos")
         let geom = prep.geometry
         let N = geom.numPatches
         let numTokens = geom.numTokens
         let outW = geom.width
-        let outH = geom.height
 
         try ensurePatchScratch(N)
         let horizBytes = prep.height * outW * 3
@@ -584,7 +751,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
 
         let rgbB, hXminB, hCntB, hCoeffB, vXminB, vCntB, vCoeffB, biIdxB, biWB, rotCosB, rotSinB, tDescB: MTLBuffer
         if useDedicatedStaging {
-            rgbB = try makeDedicatedShared(prep.rgb, label: "vision.staging.rgb")
+            rgbB = try makeDedicatedShared(prep.frames[0], label: "vision.staging.rgb")
             hXminB = try makeDedicatedShared(prep.hTab.xmins.map { Int32($0) }, label: "vision.staging.hXmin")
             hCntB = try makeDedicatedShared(prep.hTab.counts.map { Int32($0) }, label: "vision.staging.hCnt")
             hCoeffB = try makeDedicatedShared(prep.hTab.coeffs, label: "vision.staging.hCoeff")
@@ -614,38 +781,12 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             throw MetalEngineError.commandBufferFailed(stage: "MetalVisionEncoder.encode")
         }
 
-        // 1. GPU bit-exact Pillow 22-bit BICUBIC resize + merge-block-major patch packing
-        var hp = BicubicPassParams(
-            inSize: UInt32(prep.width), outSize: UInt32(outW), otherDim: UInt32(prep.height),
-            ksize: UInt32(prep.hTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH)
-        )
-        enc.setComputePipelineState(psoBicubicH)
-        enc.setBuffer(rgbB, offset: 0, index: 0)
-        enc.setBuffer(hXminB, offset: 0, index: 1)
-        enc.setBuffer(hCntB, offset: 0, index: 2)
-        enc.setBuffer(hCoeffB, offset: 0, index: 3)
-        enc.setBuffer(horizBuf!, offset: 0, index: 4)
-        enc.setBytes(&hp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
-        enc.dispatchThreads(
-            MTLSize(width: outW, height: prep.height, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
-        )
-
-        var vp = BicubicPassParams(
-            inSize: UInt32(prep.height), outSize: UInt32(outH), otherDim: UInt32(outW),
-            ksize: UInt32(prep.vTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH),
-            patchOffset: 0, temporalSlot: 2
-        )
-        enc.setComputePipelineState(psoBicubicV)
-        enc.setBuffer(horizBuf!, offset: 0, index: 0)
-        enc.setBuffer(vXminB, offset: 0, index: 1)
-        enc.setBuffer(vCntB, offset: 0, index: 2)
-        enc.setBuffer(vCoeffB, offset: 0, index: 3)
-        enc.setBuffer(patchesBuf!, offset: 0, index: 4)
-        enc.setBytes(&vp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
-        enc.dispatchThreads(
-            MTLSize(width: outW, height: outH, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+        encodeBicubicItemSlices(
+            enc: enc, prep: prep, sliceRange: 0..<1, basePatchOffset: 0,
+            rgbBuf: rgbB, frameStride: prep.frames[0].count,
+            hXminB: hXminB, hCntB: hCntB, hCoeffB: hCoeffB,
+            vXminB: vXminB, vCntB: vCntB, vCoeffB: vCoeffB,
+            psoBicubicH: psoBicubicH, psoBicubicV: psoBicubicV
         )
 
         try encodeViTAndMergers(
@@ -660,21 +801,111 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         return (cmd, outBuf, ds0Buf, ds1Buf)
     }
 
-    /// Encode multiple prepared images in memory-bounded batched ViT passes, reading all 24 ViT weight
-    /// layers ONCE per chunk and isolating each image's attention via `VarlenTileDesc` segments.
+    /// Encode a multi-frame video into contiguous `[numTokens, 2048]` outputs, automatically chunking
+    /// temporal slices so peak GPU scratch stays bounded even for long videos.
+    internal func enqueueEncodeChunkedVideo(
+        prepared prep: PreparedCPU
+    ) throws -> (commands: [(commandBuffer: MTLCommandBuffer, patches: Int)], outBuf: MTLBuffer, ds0Buf: MTLBuffer, ds1Buf: MTLBuffer) {
+        let geom = prep.geometry
+        let slicePatches = geom.numPatches
+        let sliceTokens = geom.numTokens
+        let totalSlices = prep.temporalSlices
+        let totalTokens = prep.numTokens
+
+        let maxSlicesPerChunk = max(1, maxBatchPatches / max(1, slicePatches))
+        let maxChunkPatches = min(totalSlices, maxSlicesPerChunk) * slicePatches
+        try ensurePatchScratch(maxChunkPatches)
+        let horizBytes = prep.height * geom.width * 3
+        if horizBuf == nil || horizBuf!.length < horizBytes {
+            horizBuf = try MetalPipelineLibrary.makeBufferChecked(
+                device: device, length: horizBytes, options: .storageModePrivate, label: "vision.horiz"
+            )
+        }
+
+        let (rgbB, frameStride) = try makePackedFramesShared(prep.frames, label: "vision.video.rgb")
+        let hXminB = try makeDedicatedShared(prep.hTab.xmins.map { Int32($0) }, label: "vision.video.hXmin")
+        let hCntB = try makeDedicatedShared(prep.hTab.counts.map { Int32($0) }, label: "vision.video.hCnt")
+        let hCoeffB = try makeDedicatedShared(prep.hTab.coeffs, label: "vision.video.hCoeff")
+        let vXminB = try makeDedicatedShared(prep.vTab.xmins.map { Int32($0) }, label: "vision.video.vXmin")
+        let vCntB = try makeDedicatedShared(prep.vTab.counts.map { Int32($0) }, label: "vision.video.vCnt")
+        let vCoeffB = try makeDedicatedShared(prep.vTab.coeffs, label: "vision.video.vCoeff")
+
+        let outBuf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalTokens * 2048 * 2, options: .storageModeShared, label: "vision.video.out")
+        let ds0Buf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalTokens * 2048 * 2, options: .storageModeShared, label: "vision.video.ds0")
+        let ds1Buf = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalTokens * 2048 * 2, options: .storageModeShared, label: "vision.video.ds1")
+
+        let psoBicubicH = try pso.pso(.bicubicHorizPillow)
+        let psoBicubicV = try pso.pso(.bicubicVertPackPillow)
+
+        var commands = [(commandBuffer: MTLCommandBuffer, patches: Int)]()
+        var sliceStart = 0
+        while sliceStart < totalSlices {
+            let sliceEnd = min(totalSlices, sliceStart + maxSlicesPerChunk)
+            let chunkSlices = sliceEnd - sliceStart
+            let chunkPatches = chunkSlices * slicePatches
+            let chunkTokens = chunkSlices * sliceTokens
+
+            // All temporal slices share identical repeated spatial pos/rotary tables; slice the prefix.
+            let biIdxB = try makeDedicatedShared(Array(prep.biIdx[0..<(chunkPatches * 4)]), label: "vision.video.biIdx")
+            let biWB = try makeDedicatedShared(Array(prep.biW[0..<(chunkPatches * 4)]), label: "vision.video.biW")
+            let rotCosB = try makeDedicatedShared(Array(prep.rotCos[0..<(chunkPatches * 64)]), label: "vision.video.rotCos")
+            let rotSinB = try makeDedicatedShared(Array(prep.rotSin[0..<(chunkPatches * 64)]), label: "vision.video.rotSin")
+            let segs = (0..<chunkSlices).map { s in (s * slicePatches, (s + 1) * slicePatches) }
+            let chunkTiles = VarlenTileDesc.build(segments: segs, blockRows: 32)
+            let tDescB = try makeDedicatedShared(chunkTiles, label: "vision.video.tileDescs")
+
+            guard let cmd = queue.makeCommandBuffer(),
+                  let enc = cmd.makeComputeCommandEncoder()
+            else {
+                throw MetalEngineError.commandBufferFailed(stage: "MetalVisionEncoder.encodeVideo")
+            }
+
+            encodeBicubicItemSlices(
+                enc: enc, prep: prep, sliceRange: sliceStart..<sliceEnd, basePatchOffset: 0,
+                rgbBuf: rgbB, frameStride: frameStride,
+                hXminB: hXminB, hCntB: hCntB, hCoeffB: hCoeffB,
+                vXminB: vXminB, vCntB: vCntB, vCoeffB: vCoeffB,
+                psoBicubicH: psoBicubicH, psoBicubicV: psoBicubicV
+            )
+
+            try encodeViTAndMergers(
+                enc: enc, totalPatches: chunkPatches, totalTokens: chunkTokens,
+                biIdxB: biIdxB, biWB: biWB, rotCosB: rotCosB, rotSinB: rotSinB,
+                tDescB: tDescB, numTiles: chunkTiles.count,
+                outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf,
+                outByteOffset: sliceStart * sliceTokens * 2048 * 2
+            )
+
+            enc.endEncoding()
+            cmd.commit()
+            commands.append((cmd, chunkPatches))
+            sliceStart = sliceEnd
+        }
+
+        return (commands, outBuf, ds0Buf, ds1Buf)
+    }
+
+    /// Encode multiple prepared images and/or videos in memory-bounded batched ViT passes, reading all 24
+    /// ViT weight layers ONCE per chunk and isolating each image/video slice via `VarlenTileDesc` segments.
     internal func enqueueEncodeBatch(prepared items: [PreparedCPU]) throws -> BatchSubmission {
         guard !items.isEmpty else { return BatchSubmission(slices: [], commands: []) }
         if items.count == 1 {
             let item = items[0]
+            if item.isVideo {
+                let (cmds, outBuf, ds0Buf, ds1Buf) = try enqueueEncodeChunkedVideo(prepared: item)
+                return BatchSubmission(
+                    slices: [BatchSubmission.Slice(outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf, tokenOffset: 0, numTokens: item.numTokens)],
+                    commands: cmds.map { BatchSubmission.ChunkCommand(commandBuffer: $0.commandBuffer, itemPatches: [(0, $0.patches)]) }
+                )
+            }
             let (cmd, outBuf, ds0Buf, ds1Buf) = try enqueueEncode(prepared: item, useDedicatedStaging: false)
             return BatchSubmission(
-                slices: [BatchSubmission.Slice(outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf, tokenOffset: 0, numTokens: item.geometry.numTokens)],
-                commands: [BatchSubmission.ChunkCommand(commandBuffer: cmd, itemPatches: [(0, item.geometry.numPatches)])]
+                slices: [BatchSubmission.Slice(outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf, tokenOffset: 0, numTokens: item.numTokens)],
+                commands: [BatchSubmission.ChunkCommand(commandBuffer: cmd, itemPatches: [(0, item.numPatches)])]
             )
         }
 
-        // Cap per-chunk patches so batched ViT scratch stays bounded on 8-16 GB Macs while packing batches cleanly.
-        let maxBatchPatches = profile.workingSetGiB <= 16.0 ? 4096 : 8192
+        let limit = maxBatchPatches
         var slices = [BatchSubmission.Slice]()
         slices.reserveCapacity(items.count)
         var commands = [BatchSubmission.ChunkCommand]()
@@ -689,23 +920,32 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             var chunkTokens = 0
             var maxHorizBytes = 1
             while idx < items.count {
-                let p = items[idx].geometry.numPatches
-                if !chunkIndices.isEmpty && (chunkPatches + p) > maxBatchPatches {
+                let p = items[idx].numPatches
+                if !chunkIndices.isEmpty && (chunkPatches + p) > limit {
                     break
                 }
                 chunkIndices.append(idx)
                 chunkPatches += p
-                chunkTokens += items[idx].geometry.numTokens
+                chunkTokens += items[idx].numTokens
                 maxHorizBytes = max(maxHorizBytes, items[idx].height * items[idx].geometry.width * 3)
                 idx += 1
+                if p > limit { break }
             }
 
             if chunkIndices.count == 1 {
                 let itemIdx = chunkIndices[0]
                 let item = items[itemIdx]
-                let (cmd, outBuf, ds0Buf, ds1Buf) = try enqueueEncode(prepared: item, useDedicatedStaging: true)
-                slices.append(BatchSubmission.Slice(outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf, tokenOffset: 0, numTokens: item.geometry.numTokens))
-                commands.append(BatchSubmission.ChunkCommand(commandBuffer: cmd, itemPatches: [(itemIdx, item.geometry.numPatches)]))
+                if item.isVideo {
+                    let (cmds, outBuf, ds0Buf, ds1Buf) = try enqueueEncodeChunkedVideo(prepared: item)
+                    slices.append(BatchSubmission.Slice(outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf, tokenOffset: 0, numTokens: item.numTokens))
+                    for c in cmds {
+                        commands.append(BatchSubmission.ChunkCommand(commandBuffer: c.commandBuffer, itemPatches: [(itemIdx, c.patches)]))
+                    }
+                } else {
+                    let (cmd, outBuf, ds0Buf, ds1Buf) = try enqueueEncode(prepared: item, useDedicatedStaging: true)
+                    slices.append(BatchSubmission.Slice(outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf, tokenOffset: 0, numTokens: item.numTokens))
+                    commands.append(BatchSubmission.ChunkCommand(commandBuffer: cmd, itemPatches: [(itemIdx, item.numPatches)]))
+                }
                 continue
             }
 
@@ -740,8 +980,8 @@ public final class MetalVisionEncoder: @unchecked Sendable {
                         q0: t.q0 + off32
                     ))
                 }
-                itemPatches.append((itemIdx, item.geometry.numPatches))
-                runningPatchOff += item.geometry.numPatches
+                itemPatches.append((itemIdx, item.numPatches))
+                runningPatchOff += item.numPatches
             }
 
             let biIdxB = try makeDedicatedShared(biIdxAll, label: "vision.batch.biIdx")
@@ -760,13 +1000,12 @@ public final class MetalVisionEncoder: @unchecked Sendable {
                 throw MetalEngineError.commandBufferFailed(stage: "MetalVisionEncoder.encodeBatch")
             }
 
-            // 1. Bicubic resize + pack each image directly into patchesBuf[patchOffset...]
+            // 1. Bicubic resize + pack each image or video directly into patchesBuf[patchOffset...]
             var patchOff = 0
             var tokOff = 0
             for itemIdx in chunkIndices {
                 let prep = items[itemIdx]
-                let geom = prep.geometry
-                let rgbB = try makeDedicatedShared(prep.rgb, label: "vision.batch.rgb")
+                let (rgbB, frameStride) = try makePackedFramesShared(prep.frames, label: "vision.batch.rgb")
                 let hXminB = try makeDedicatedShared(prep.hTab.xmins.map { Int32($0) }, label: "vision.batch.hXmin")
                 let hCntB = try makeDedicatedShared(prep.hTab.counts.map { Int32($0) }, label: "vision.batch.hCnt")
                 let hCoeffB = try makeDedicatedShared(prep.hTab.coeffs, label: "vision.batch.hCoeff")
@@ -774,45 +1013,20 @@ public final class MetalVisionEncoder: @unchecked Sendable {
                 let vCntB = try makeDedicatedShared(prep.vTab.counts.map { Int32($0) }, label: "vision.batch.vCnt")
                 let vCoeffB = try makeDedicatedShared(prep.vTab.coeffs, label: "vision.batch.vCoeff")
 
-                var hp = BicubicPassParams(
-                    inSize: UInt32(prep.width), outSize: UInt32(geom.width), otherDim: UInt32(prep.height),
-                    ksize: UInt32(prep.hTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH)
-                )
-                enc.setComputePipelineState(psoBicubicH)
-                enc.setBuffer(rgbB, offset: 0, index: 0)
-                enc.setBuffer(hXminB, offset: 0, index: 1)
-                enc.setBuffer(hCntB, offset: 0, index: 2)
-                enc.setBuffer(hCoeffB, offset: 0, index: 3)
-                enc.setBuffer(horizBuf!, offset: 0, index: 4)
-                enc.setBytes(&hp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
-                enc.dispatchThreads(
-                    MTLSize(width: geom.width, height: prep.height, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
-                )
-
-                var vp = BicubicPassParams(
-                    inSize: UInt32(prep.height), outSize: UInt32(geom.height), otherDim: UInt32(geom.width),
-                    ksize: UInt32(prep.vTab.ksize), patchW: UInt32(geom.patchW), patchH: UInt32(geom.patchH),
-                    patchOffset: UInt32(patchOff), temporalSlot: 2
-                )
-                enc.setComputePipelineState(psoBicubicV)
-                enc.setBuffer(horizBuf!, offset: 0, index: 0)
-                enc.setBuffer(vXminB, offset: 0, index: 1)
-                enc.setBuffer(vCntB, offset: 0, index: 2)
-                enc.setBuffer(vCoeffB, offset: 0, index: 3)
-                enc.setBuffer(patchesBuf!, offset: 0, index: 4)
-                enc.setBytes(&vp, length: MemoryLayout<BicubicPassParams>.size, index: 5)
-                enc.dispatchThreads(
-                    MTLSize(width: geom.width, height: geom.height, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+                encodeBicubicItemSlices(
+                    enc: enc, prep: prep, sliceRange: 0..<prep.temporalSlices, basePatchOffset: patchOff,
+                    rgbBuf: rgbB, frameStride: frameStride,
+                    hXminB: hXminB, hCntB: hCntB, hCoeffB: hCoeffB,
+                    vXminB: vXminB, vCntB: vCntB, vCoeffB: vCoeffB,
+                    psoBicubicH: psoBicubicH, psoBicubicV: psoBicubicV
                 )
 
                 slices.append(BatchSubmission.Slice(
                     outBuf: outBuf, ds0Buf: ds0Buf, ds1Buf: ds1Buf,
-                    tokenOffset: tokOff, numTokens: geom.numTokens
+                    tokenOffset: tokOff, numTokens: prep.numTokens
                 ))
-                patchOff += geom.numPatches
-                tokOff += geom.numTokens
+                patchOff += prep.numPatches
+                tokOff += prep.numTokens
             }
 
             // 2-5. Single batched ViT + DeepStack + Merger pass over all `chunkPatches` patches
@@ -850,6 +1064,36 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             deepstack1: ds1Buf,
             geometry: prep.geometry,
             gpuMs: gpuMs
+        )
+    }
+
+    /// Encode a multi-frame RGB video (`>= 2` frames) into GPU-resident `[numTokens, 2048]` FP16
+    /// plus its 2 DeepStack feature buffers (blocks 8 & 16).
+    public func encodeVideo(
+        framesRGB: [[UInt8]],
+        width: Int,
+        height: Int,
+        sliceTimestamps: [Double],
+        geometry explicitGeometry: VideoGeometry? = nil,
+        maxPixels: Int? = nil
+    ) throws -> EncodedVideoBuffer {
+        let prep = try Self.prepareVideoCPU(
+            framesRGB: framesRGB, width: width, height: height,
+            sliceTimestamps: sliceTimestamps, geometry: explicitGeometry, maxPixels: maxPixels
+        )
+        let (cmds, outBuf, ds0Buf, ds1Buf) = try enqueueEncodeChunkedVideo(prepared: prep)
+        var totalMs = 0.0
+        for c in cmds {
+            c.commandBuffer.waitUntilCompleted()
+            totalMs += try MetalPipelineLibrary.verifyCompleted(c.commandBuffer, stage: "MetalVisionEncoder.encodeVideo")
+        }
+        return EncodedVideoBuffer(
+            buffer: outBuf,
+            deepstack0: ds0Buf,
+            deepstack1: ds1Buf,
+            geometry: prep.videoGeometry!,
+            sliceTimestamps: prep.sliceTimestamps,
+            gpuMs: totalMs
         )
     }
 }

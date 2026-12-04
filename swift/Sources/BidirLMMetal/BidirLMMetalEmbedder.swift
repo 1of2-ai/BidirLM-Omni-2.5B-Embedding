@@ -56,10 +56,195 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         }
     }
 
+    public struct VideoInput: Sendable {
+        public let framesRGB: [[UInt8]]
+        public let width: Int
+        public let height: Int
+        public let sliceTimestamps: [Double]
+        public let geometry: VideoGeometry?
+        public let maxPixels: Int?
+
+        public var numFrames: Int { framesRGB.count }
+
+        /// Create a video input from raw RGB `[height * width * 3]` frames.
+        /// Supply either explicit per-frame `frameTimestampsSeconds` or a constant `fps` (default 2.0).
+        public init(
+            framesRGB: [[UInt8]],
+            width: Int,
+            height: Int,
+            fps: Double = VideoGeometry.defaultFPS,
+            frameTimestampsSeconds: [Double]? = nil,
+            geometry: VideoGeometry? = nil,
+            maxPixels: Int? = nil
+        ) throws {
+            guard framesRGB.count >= VideoGeometry.temporalPatchSize else {
+                throw VideoPreprocess.VideoError.invalidFrameCount(framesRGB.count)
+            }
+            let expectedBytes = width * height * 3
+            guard width > 0, height > 0 else {
+                throw ImagePreprocess.ImageError.invalidDimensions(width: width, height: height, byteCount: expectedBytes)
+            }
+            for (i, frame) in framesRGB.enumerated() where frame.count != expectedBytes {
+                throw VideoPreprocess.VideoError.inconsistentFrameDimensions(
+                    expectedWidth: width, expectedHeight: height, frameIndex: i, gotBytes: frame.count
+                )
+            }
+            let sliceTs: [Double]
+            if let explicit = frameTimestampsSeconds {
+                guard explicit.count == framesRGB.count else {
+                    throw VideoPreprocess.VideoError.invalidTimestamps(expected: framesRGB.count, got: explicit.count)
+                }
+                sliceTs = try VideoPreprocess.calculateSliceTimestamps(frameTimestampsSeconds: explicit)
+            } else {
+                let indices = Array(0..<framesRGB.count)
+                sliceTs = try VideoPreprocess.calculateSliceTimestamps(frameIndices: indices, videoFPS: fps)
+            }
+            self.framesRGB = framesRGB
+            self.width = width
+            self.height = height
+            self.sliceTimestamps = sliceTs
+            self.geometry = geometry
+            self.maxPixels = maxPixels
+        }
+
+        /// Create a video input from an array of equal-dimension `ImageInput` frames.
+        public init(
+            frames: [ImageInput],
+            fps: Double = VideoGeometry.defaultFPS,
+            frameTimestampsSeconds: [Double]? = nil,
+            geometry: VideoGeometry? = nil,
+            maxPixels: Int? = nil
+        ) throws {
+            guard let first = frames.first else {
+                throw VideoPreprocess.VideoError.invalidFrameCount(0)
+            }
+            for (i, f) in frames.enumerated() where f.width != first.width || f.height != first.height {
+                throw VideoPreprocess.VideoError.inconsistentFrameDimensions(
+                    expectedWidth: first.width, expectedHeight: first.height, frameIndex: i, gotBytes: f.rgb.count
+                )
+            }
+            try self.init(
+                framesRGB: frames.map(\.rgb),
+                width: first.width,
+                height: first.height,
+                fps: fps,
+                frameTimestampsSeconds: frameTimestampsSeconds,
+                geometry: geometry,
+                maxPixels: maxPixels
+            )
+        }
+
+        /// Create a video input from an array of equal-dimension `CGImage` frames.
+        public init(
+            cgImages: [CGImage],
+            fps: Double = VideoGeometry.defaultFPS,
+            frameTimestampsSeconds: [Double]? = nil,
+            geometry: VideoGeometry? = nil,
+            maxPixels: Int? = nil
+        ) throws {
+            guard cgImages.count >= VideoGeometry.temporalPatchSize else {
+                throw VideoPreprocess.VideoError.invalidFrameCount(cgImages.count)
+            }
+            var framesRGB = [[UInt8]]()
+            framesRGB.reserveCapacity(cgImages.count)
+            var expectedW = 0
+            var expectedH = 0
+            for (i, img) in cgImages.enumerated() {
+                let decoded = try ImagePreprocess.extractRGB(from: img)
+                if i == 0 {
+                    expectedW = decoded.width
+                    expectedH = decoded.height
+                } else if decoded.width != expectedW || decoded.height != expectedH {
+                    throw VideoPreprocess.VideoError.inconsistentFrameDimensions(
+                        expectedWidth: expectedW, expectedHeight: expectedH, frameIndex: i, gotBytes: decoded.rgb.count
+                    )
+                }
+                framesRGB.append(decoded.rgb)
+            }
+            try self.init(
+                framesRGB: framesRGB,
+                width: expectedW,
+                height: expectedH,
+                fps: fps,
+                frameTimestampsSeconds: frameTimestampsSeconds,
+                geometry: geometry,
+                maxPixels: maxPixels
+            )
+        }
+
+        /// Decode sampled RGB frames synchronously from a local movie file (`.mp4`, `.mov`, etc.).
+        public init(
+            url: URL,
+            fps: Double? = nil,
+            numFrames: Int? = nil,
+            minFrames: Int = VideoGeometry.defaultMinFrames,
+            maxFrames: Int = VideoGeometry.defaultMaxFrames,
+            geometry: VideoGeometry? = nil,
+            maxPixels: Int? = nil
+        ) throws {
+            let loaded = try VideoPreprocess.loadFrames(
+                from: url, fps: fps, numFrames: numFrames, minFrames: minFrames, maxFrames: maxFrames
+            )
+            let sliceTs = try VideoPreprocess.calculateSliceTimestamps(
+                frameIndices: loaded.frameIndices, videoFPS: loaded.sourceFPS
+            )
+            self.framesRGB = loaded.framesRGB
+            self.width = loaded.width
+            self.height = loaded.height
+            self.sliceTimestamps = sliceTs
+            self.geometry = geometry
+            self.maxPixels = maxPixels
+        }
+
+        /// Decode sampled RGB frames asynchronously from a local movie file without blocking caller threads.
+        public static func load(
+            url: URL,
+            fps: Double? = nil,
+            numFrames: Int? = nil,
+            minFrames: Int = VideoGeometry.defaultMinFrames,
+            maxFrames: Int = VideoGeometry.defaultMaxFrames,
+            geometry: VideoGeometry? = nil,
+            maxPixels: Int? = nil
+        ) async throws -> VideoInput {
+            let loaded = try await VideoPreprocess.loadFramesAsync(
+                from: url, fps: fps, numFrames: numFrames, minFrames: minFrames, maxFrames: maxFrames
+            )
+            let sliceTs = try VideoPreprocess.calculateSliceTimestamps(
+                frameIndices: loaded.frameIndices, videoFPS: loaded.sourceFPS
+            )
+            return VideoInput(
+                prevalidatedFrames: loaded.framesRGB,
+                width: loaded.width,
+                height: loaded.height,
+                sliceTimestamps: sliceTs,
+                geometry: geometry,
+                maxPixels: maxPixels
+            )
+        }
+
+        private init(
+            prevalidatedFrames: [[UInt8]],
+            width: Int,
+            height: Int,
+            sliceTimestamps: [Double],
+            geometry: VideoGeometry?,
+            maxPixels: Int?
+        ) {
+            self.framesRGB = prevalidatedFrames
+            self.width = width
+            self.height = height
+            self.sliceTimestamps = sliceTimestamps
+            self.geometry = geometry
+            self.maxPixels = maxPixels
+        }
+    }
+
     public enum MultimodalPart: @unchecked Sendable {
         case text(String)
         case image(ImageInput)
         case encodedImage(EncodedImageBuffer)
+        case video(VideoInput)
+        case encodedVideo(EncodedVideoBuffer)
         case audio(AudioInput)
         case encodedAudio(EncodedAudioBuffer)
     }
@@ -83,6 +268,14 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
 
         public static func encodedImage(_ image: EncodedImageBuffer) -> EmbedRequest {
             EmbedRequest(parts: [.encodedImage(image)], prompt: nil)
+        }
+
+        public static func video(_ video: VideoInput) -> EmbedRequest {
+            EmbedRequest(parts: [.video(video)], prompt: nil)
+        }
+
+        public static func encodedVideo(_ video: EncodedVideoBuffer) -> EmbedRequest {
+            EmbedRequest(parts: [.encodedVideo(video)], prompt: nil)
         }
 
         public static func audio(_ audio: AudioInput) -> EmbedRequest {
@@ -476,6 +669,33 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         return EncodedImageBuffer(buffer: outBuf, deepstack0: ds0Buf, deepstack1: ds1Buf, geometry: prep.geometry, gpuMs: gpuMs)
     }
 
+    public func encodeVideo(_ input: VideoInput) throws -> EncodedVideoBuffer {
+        let prep = try MetalVisionEncoder.prepareVideoCPU(
+            framesRGB: input.framesRGB,
+            width: input.width,
+            height: input.height,
+            sliceTimestamps: input.sliceTimestamps,
+            geometry: input.geometry,
+            maxPixels: input.maxPixels
+        )
+        lock.lock()
+        defer { lock.unlock() }
+        let (cmds, outBuf, ds0Buf, ds1Buf) = try visionEncoder.enqueueEncodeChunkedVideo(prepared: prep)
+        var totalMs = 0.0
+        for c in cmds {
+            c.commandBuffer.waitUntilCompleted()
+            totalMs += try MetalPipelineLibrary.verifyCompleted(c.commandBuffer, stage: "BidirLMMetalEmbedder.encodeVideo")
+        }
+        return EncodedVideoBuffer(
+            buffer: outBuf,
+            deepstack0: ds0Buf,
+            deepstack1: ds1Buf,
+            geometry: prep.videoGeometry!,
+            sliceTimestamps: prep.sliceTimestamps,
+            gpuMs: totalMs
+        )
+    }
+
     public func encodeAudio(_ input: AudioInput) throws -> EncodedAudioBuffer {
         let prep = try MetalAudioEncoder.prepareCPU(samples16k: input.samples16k)
         lock.lock()
@@ -500,6 +720,14 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         try embedBatch([.encodedImage(encoded)], normalize: normalize)[0]
     }
 
+    public func embedVideo(_ input: VideoInput, normalize: Bool = false) throws -> EmbeddingResult {
+        try embedBatch([.video(input)], normalize: normalize)[0]
+    }
+
+    public func embedVideo(encoded: EncodedVideoBuffer, normalize: Bool = false) throws -> EmbeddingResult {
+        try embedBatch([.encodedVideo(encoded)], normalize: normalize)[0]
+    }
+
     public func embedAudio(_ input: AudioInput, normalize: Bool = false) throws -> EmbeddingResult {
         try embedBatch([.audio(input)], normalize: normalize)[0]
     }
@@ -513,7 +741,7 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
     }
 
     private enum ResolvedImage {
-        case preEncoded(EncodedImageBuffer)
+        case preEncoded(buf: MTLBuffer, ds0: MTLBuffer, ds1: MTLBuffer, numTokens: Int)
         case raw(batchIdx: Int, prep: MetalVisionEncoder.PreparedCPU)
     }
 
@@ -565,8 +793,23 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
                     rawImageCount += 1
                     promptParts.append(.image(numTokens: prep.geometry.numTokens, gridTHW: prep.geometry.gridTHW))
                 case .encodedImage(let enc):
-                    resolvedImages.append(.preEncoded(enc))
+                    resolvedImages.append(.preEncoded(buf: enc.buffer, ds0: enc.deepstack0, ds1: enc.deepstack1, numTokens: enc.numTokens))
                     promptParts.append(.image(numTokens: enc.numTokens, gridTHW: enc.gridTHW))
+                case .video(let vidIn):
+                    let prep = try MetalVisionEncoder.prepareVideoCPU(
+                        framesRGB: vidIn.framesRGB,
+                        width: vidIn.width,
+                        height: vidIn.height,
+                        sliceTimestamps: vidIn.sliceTimestamps,
+                        geometry: vidIn.geometry,
+                        maxPixels: vidIn.maxPixels
+                    )
+                    resolvedImages.append(.raw(batchIdx: bIdx, prep: prep))
+                    rawImageCount += 1
+                    promptParts.append(.video(numTokens: prep.numTokens, gridTHW: prep.gridTHW, frameTimestamps: prep.sliceTimestamps))
+                case .encodedVideo(let enc):
+                    resolvedImages.append(.preEncoded(buf: enc.buffer, ds0: enc.deepstack0, ds1: enc.deepstack1, numTokens: enc.numTokens))
+                    promptParts.append(.video(numTokens: enc.numTokens, gridTHW: enc.gridTHW, frameTimestamps: enc.sliceTimestamps))
                 case .audio(let audIn):
                     let prep = try MetalAudioEncoder.prepareCPU(samples16k: audIn.samples16k)
                     resolvedAudios.append(.raw(batchIdx: bIdx, prep: prep))
@@ -639,8 +882,8 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         var rawVisCursor = 0
         for item in resolvedImages {
             switch item {
-            case .preEncoded(let enc):
-                allEncodedImages.append((enc.buffer, enc.deepstack0, enc.deepstack1, 0, enc.numTokens))
+            case .preEncoded(let buf, let ds0, let ds1, let numTokens):
+                allEncodedImages.append((buf, ds0, ds1, 0, numTokens))
             case .raw:
                 let sl = visionBatch.slices[rawVisCursor]
                 rawVisCursor += 1
