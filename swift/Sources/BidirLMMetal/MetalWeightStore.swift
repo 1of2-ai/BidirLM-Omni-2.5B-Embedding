@@ -5,6 +5,17 @@ import Metal
 
 /// Zero-copy `mmap`-backed `.bidirmetal` weight store mapped directly into a single unified-memory `MTLBuffer`.
 public final class MetalWeightStore: @unchecked Sendable {
+    public struct QuantWeight: Sendable, Equatable {
+        public let qOff: Int
+        public let sOff: Int
+        public let isUInt4: Bool
+    }
+
+    public enum TowerWeight: Sendable, Equatable {
+        case fp16(offset: Int)
+        case int8G32(qOff: Int, sOff: Int)
+    }
+
     public struct TensorEntry: Sendable, Codable {
         public let dtype: String
         public let shape: [Int]
@@ -111,17 +122,21 @@ public final class MetalWeightStore: @unchecked Sendable {
         public let sourceRepo: String
         public let sourceRevision: String
         public let recipe: String
+        public let towerQuant: String?
         public let groupSize: Int
         public let textConfig: TextConfig
         public let visionConfig: VisionConfig
         public let audioConfig: AudioConfig
         public let tensors: [String: TensorEntry]
 
+        public var resolvedTowerQuant: String { towerQuant ?? "fp16" }
+
         enum CodingKeys: String, CodingKey {
             case format
             case sourceRepo = "source_repo"
             case sourceRevision = "source_revision"
             case recipe
+            case towerQuant = "tower_quant"
             case groupSize = "group_size"
             case textConfig = "text_config"
             case visionConfig = "vision_config"
@@ -130,20 +145,28 @@ public final class MetalWeightStore: @unchecked Sendable {
         }
     }
 
-    public enum StoreError: Error, LocalizedError {
+    public enum StoreError: Error, LocalizedError, Equatable {
         case openFailed(String, Int32)
         case mmapFailed(Int32)
         case invalidMagic(String)
+        case corruptArchive(String)
+        case unsupportedArchitecture(String)
         case metalBufferFailed
         case missingTensor(String)
+        case missingScales(String)
+        case unexpectedDtype(tensor: String, got: String, expected: String)
 
         public var errorDescription: String? {
             switch self {
             case .openFailed(let p, let e): return "Failed to open \(p): errno=\(e)"
             case .mmapFailed(let e): return "mmap failed: errno=\(e)"
             case .invalidMagic(let m): return "Invalid .bidirmetal magic: \(m)"
+            case .corruptArchive(let msg): return "Corrupt .bidirmetal archive: \(msg)"
+            case .unsupportedArchitecture(let msg): return "Unsupported .bidirmetal model architecture: \(msg)"
             case .metalBufferFailed: return "MTLDevice.makeBuffer(bytesNoCopy:) returned nil"
             case .missingTensor(let k): return "Missing tensor '\(k)' in .bidirmetal"
+            case .missingScales(let k): return "Quantized tensor '\(k)' is missing scales_offset in .bidirmetal"
+            case .unexpectedDtype(let t, let got, let exp): return "Tensor '\(t)' has dtype '\(got)', expected \(exp)"
             }
         }
     }
@@ -152,6 +175,7 @@ public final class MetalWeightStore: @unchecked Sendable {
     public let buffer: MTLBuffer
     public let fileSize: Int
     public let loadSeconds: Double
+    public let hasUInt4Weights: Bool
 
     private let mappedPtr: UnsafeMutableRawPointer
 
@@ -164,21 +188,44 @@ public final class MetalWeightStore: @unchecked Sendable {
         var st = stat()
         guard fstat(fd, &st) == 0 else { throw StoreError.openFailed(url.path, errno) }
         let size = Int(st.st_size)
+        guard size >= 32 else {
+            throw StoreError.corruptArchive("File too small (\(size) bytes, minimum header is 32 bytes)")
+        }
 
         guard let ptr = mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0), ptr != MAP_FAILED else {
             throw StoreError.mmapFailed(errno)
+        }
+        var shouldUnmap = true
+        defer {
+            if shouldUnmap {
+                munmap(ptr, size)
+            }
         }
 
         let magicBytes = Data(bytes: ptr, count: 8)
         let magic = String(decoding: magicBytes, as: UTF8.self)
         guard magic == "BIDIRM01" else {
-            munmap(ptr, size)
             throw StoreError.invalidMagic(magic)
         }
 
         let headerLen = ptr.load(fromByteOffset: 8, as: UInt64.self)
+        let dataOffset = ptr.load(fromByteOffset: 16, as: UInt64.self)
+        guard headerLen > 0, headerLen <= UInt64(size - 32) else {
+            throw StoreError.corruptArchive("Invalid header_json_len=\(headerLen) for fileSize=\(size)")
+        }
+        guard dataOffset >= 32 + headerLen, dataOffset <= UInt64(size) else {
+            throw StoreError.corruptArchive("Invalid data_offset=\(dataOffset) for headerLen=\(headerLen), fileSize=\(size)")
+        }
+
         let jsonData = Data(bytesNoCopy: ptr.advanced(by: 32), count: Int(headerLen), deallocator: .none)
-        let manifest = try JSONDecoder().decode(Manifest.self, from: jsonData)
+        let manifest: Manifest
+        do {
+            manifest = try JSONDecoder().decode(Manifest.self, from: jsonData)
+        } catch {
+            throw StoreError.corruptArchive("Failed to decode JSON manifest: \(error.localizedDescription)")
+        }
+
+        try Self.validateManifest(manifest, fileSize: size)
 
         guard let mtlBuf = device.makeBuffer(
             bytesNoCopy: ptr,
@@ -186,16 +233,58 @@ public final class MetalWeightStore: @unchecked Sendable {
             options: [.storageModeShared],
             deallocator: nil
         ) else {
-            munmap(ptr, size)
             throw StoreError.metalBufferFailed
         }
 
+        shouldUnmap = false
         self.mappedPtr = ptr
         self.fileSize = size
         self.manifest = manifest
         self.buffer = mtlBuf
+        self.hasUInt4Weights = manifest.tensors.values.contains { $0.dtype == "uint4_g32" }
         let d = ContinuousClock.now - t0
         self.loadSeconds = Double(d.components.seconds) + Double(d.components.attoseconds) * 1e-18
+    }
+
+    private static func validateManifest(_ m: Manifest, fileSize: Int) throws {
+        guard m.format == "BIDIRM01" else {
+            throw StoreError.corruptArchive("Manifest format '\(m.format)' != BIDIRM01")
+        }
+        guard m.groupSize == 32 else {
+            throw StoreError.unsupportedArchitecture("group_size=\(m.groupSize) (engine requires 32)")
+        }
+        let tc = m.textConfig
+        guard tc.hiddenSize == 2048, tc.intermediateSize == 6144,
+              tc.numAttentionHeads == 16, tc.numKeyValueHeads == 8, tc.headDim == 128,
+              tc.numHiddenLayers > 0, tc.vocabSize > 0
+        else {
+            throw StoreError.unsupportedArchitecture(
+                "text_config (H=\(tc.hiddenSize), inter=\(tc.intermediateSize), Q=\(tc.numAttentionHeads), KV=\(tc.numKeyValueHeads), D=\(tc.headDim)) does not match BidirLM-Omni-2.5B kernel contract"
+            )
+        }
+        let vc = m.visionConfig
+        guard vc.hiddenSize == 1024, vc.intermediateSize == 4096, vc.numHeads == 16, vc.headDim == 64,
+              vc.outHiddenSize == 2048, vc.patchSize == 16, vc.spatialMergeSize == 2
+        else {
+            throw StoreError.unsupportedArchitecture("vision_config does not match Qwen3-VL ViT kernel contract")
+        }
+        let ac = m.audioConfig
+        guard ac.dModel == 1024, ac.encoderFFNDim == 4096, ac.encoderAttentionHeads == 16, ac.headDim == 64,
+              ac.numMelBins == 128, ac.downsampleHiddenSize == 480, ac.outputDim == 2048
+        else {
+            throw StoreError.unsupportedArchitecture("audio_config does not match BidirLM-Omni Audio kernel contract")
+        }
+
+        for (name, e) in m.tensors {
+            guard e.offset >= 0, e.bytes >= 0, e.offset <= fileSize, e.bytes <= fileSize - e.offset else {
+                throw StoreError.corruptArchive("Tensor '\(name)' payload [\(e.offset)..<\(e.offset + e.bytes)) exceeds fileSize=\(fileSize)")
+            }
+            if let sOff = e.scalesOffset {
+                guard let sBytes = e.scalesBytes, sOff >= 0, sBytes >= 0, sOff <= fileSize, sBytes <= fileSize - sOff else {
+                    throw StoreError.corruptArchive("Tensor '\(name)' scales range out of bounds (fileSize=\(fileSize))")
+                }
+            }
+        }
     }
 
     deinit {
@@ -207,5 +296,35 @@ public final class MetalWeightStore: @unchecked Sendable {
             throw StoreError.missingTensor(name)
         }
         return e
+    }
+
+    public func quantTensor(_ name: String) throws -> QuantWeight {
+        let e = try tensor(name)
+        guard let sOff = e.scalesOffset else {
+            throw StoreError.missingScales(name)
+        }
+        switch e.dtype {
+        case "int8_g32":
+            return QuantWeight(qOff: e.offset, sOff: sOff, isUInt4: false)
+        case "uint4_g32":
+            return QuantWeight(qOff: e.offset, sOff: sOff, isUInt4: true)
+        default:
+            throw StoreError.unexpectedDtype(tensor: name, got: e.dtype, expected: "int8_g32 or uint4_g32")
+        }
+    }
+
+    public func towerWeight(_ name: String) throws -> TowerWeight {
+        let e = try tensor(name)
+        switch e.dtype {
+        case "fp16":
+            return .fp16(offset: e.offset)
+        case "int8_g32":
+            guard let sOff = e.scalesOffset else {
+                throw StoreError.missingScales(name)
+            }
+            return .int8G32(qOff: e.offset, sOff: sOff)
+        default:
+            throw StoreError.unexpectedDtype(tensor: name, got: e.dtype, expected: "fp16 or int8_g32")
+        }
     }
 }

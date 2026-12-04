@@ -5,10 +5,10 @@ import Metal
 
 /// Bare-metal Swift 6.4 + Metal 4 / MPP omnimodal embedding engine for `BidirLM-Omni-2.5B-Embedding` (macOS 26.2+).
 ///
-/// Zero runtime shader compilation (precompiled `.metallib`), zero-copy `mmap` `.bidirmetal` weights (<5 ms),
-/// zero sequence-length padding, lazy Vision & Audio towers (`0 MiB` until used), DeepStack injection at
-/// backbone layers 0 & 1, and packed variable-length GPU batching (`embedBatch`) across text, image, audio,
-/// and interleaved multimodal inputs.
+/// Zero runtime shader compilation (precompiled `.metallib`), zero-copy `mmap` `.bidirmetal` weights (<16 ms),
+/// zero sequence-length padding, lazy Vision & Audio towers (`0 MiB` until used) with `releaseTransientMemory()`,
+/// dual FP16/`int8_g32` tower support, DeepStack injection at backbone layers 0 & 1, and packed variable-length
+/// GPU batching (`embedBatch`) across text, image, audio, and interleaved multimodal inputs.
 public final class BidirLMMetalEmbedder: @unchecked Sendable {
     public struct ImageInput: Sendable {
         public let rgb: [UInt8]
@@ -23,8 +23,8 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             self.geometry = geometry
         }
 
-        public init(url: URL, geometry: VisionGeometry? = nil) throws {
-            let decoded = try ImagePreprocess.loadRGB(from: url)
+        public init(url: URL, geometry: VisionGeometry? = nil, applyExifOrientation: Bool = true) throws {
+            let decoded = try ImagePreprocess.loadRGB(from: url, applyExifOrientation: applyExifOrientation)
             self.rgb = decoded.rgb
             self.width = decoded.width
             self.height = decoded.height
@@ -77,20 +77,20 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             EmbedRequest(parts: [.text(text)], prompt: prompt)
         }
 
-        public static func image(_ image: ImageInput, prompt: String? = nil) -> EmbedRequest {
-            EmbedRequest(parts: [.image(image)], prompt: prompt)
+        public static func image(_ image: ImageInput) -> EmbedRequest {
+            EmbedRequest(parts: [.image(image)], prompt: nil)
         }
 
-        public static func encodedImage(_ image: EncodedImageBuffer, prompt: String? = nil) -> EmbedRequest {
-            EmbedRequest(parts: [.encodedImage(image)], prompt: prompt)
+        public static func encodedImage(_ image: EncodedImageBuffer) -> EmbedRequest {
+            EmbedRequest(parts: [.encodedImage(image)], prompt: nil)
         }
 
-        public static func audio(_ audio: AudioInput, prompt: String? = nil) -> EmbedRequest {
-            EmbedRequest(parts: [.audio(audio)], prompt: prompt)
+        public static func audio(_ audio: AudioInput) -> EmbedRequest {
+            EmbedRequest(parts: [.audio(audio)], prompt: nil)
         }
 
-        public static func encodedAudio(_ audio: EncodedAudioBuffer, prompt: String? = nil) -> EmbedRequest {
-            EmbedRequest(parts: [.encodedAudio(audio)], prompt: prompt)
+        public static func encodedAudio(_ audio: EncodedAudioBuffer) -> EmbedRequest {
+            EmbedRequest(parts: [.encodedAudio(audio)], prompt: nil)
         }
     }
 
@@ -109,21 +109,17 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         case missingWeights(String)
         case missingTokenizer(String)
         case commandBufferFailed
+        case mismatchedQuantDtypes(String)
 
         public var errorDescription: String? {
             switch self {
             case .noMetalDevice: return "MTLCreateSystemDefaultDevice() returned nil"
             case .missingWeights(let d): return "No .bidirmetal weight archive found in \(d)"
             case .missingTokenizer(let d): return "No tokenizer.json found in \(d)"
-            case .commandBufferFailed: return "Failed to create Metal command buffer"
+            case .commandBufferFailed: return "Failed to create Metal command buffer or encoder"
+            case .mismatchedQuantDtypes(let msg): return "Mismatched quantized weight dtypes: \(msg)"
             }
         }
-    }
-
-    private struct QuantWeight {
-        let qOff: Int
-        let sOff: Int
-        let isUInt4: Bool
     }
 
     private struct LayerOffsets {
@@ -132,11 +128,11 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         let postAttnNorm: Int
         let qNorm: Int
         let kNorm: Int
-        let attnQkv: QuantWeight
-        let attnO: QuantWeight
-        let mlpGate: QuantWeight
-        let mlpUp: QuantWeight
-        let mlpDown: QuantWeight
+        let attnQkv: MetalWeightStore.QuantWeight
+        let attnO: MetalWeightStore.QuantWeight
+        let mlpGate: MetalWeightStore.QuantWeight
+        let mlpUp: MetalWeightStore.QuantWeight
+        let mlpDown: MetalWeightStore.QuantWeight
     }
 
     public let device: MTLDevice
@@ -154,6 +150,7 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
     private let embedSOff: Int
     private let finalNormOff: Int
     private let rmsEps: Float
+    private let vocabSize: UInt32
     private let layers: [LayerOffsets]
     private let lock = NSLock()
 
@@ -210,36 +207,45 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
 
         let wStore = try MetalWeightStore(url: wURL, device: dev)
         self.store = wStore
-        self.pipelines = try MetalPipelineLibrary(device: dev)
-        self.arena = MetalScratchArena(device: dev, initialMaxSeq: self.profile.defaultInitialMaxSeq)
+        self.pipelines = try MetalPipelineLibrary(
+            device: dev,
+            profile: self.profile,
+            warmUpBackbone: true,
+            includeUInt4: wStore.hasUInt4Weights
+        )
+        self.arena = try MetalScratchArena(device: dev, initialMaxSeq: self.profile.defaultInitialMaxSeq)
         self.visionEncoder = try MetalVisionEncoder(device: dev, queue: q, store: wStore, pipelines: pipelines, profile: self.profile)
         self.audioEncoder = try MetalAudioEncoder(device: dev, queue: q, store: wStore, pipelines: pipelines, profile: self.profile)
         self.tokenizer = try Qwen3Tokenizer(tokenizerJSONURL: tURL)
 
         let embE = try wStore.tensor("E.embed")
+        guard let embScales = embE.scalesOffset else {
+            throw MetalWeightStore.StoreError.missingScales("E.embed")
+        }
         self.embedQOff = embE.offset
-        self.embedSOff = embE.scalesOffset!
+        self.embedSOff = embScales
         self.finalNormOff = try wStore.tensor("F.norm").offset
         self.rmsEps = wStore.manifest.textConfig.rmsNormEps
-
-        func loadQ(_ name: String) throws -> QuantWeight {
-            let e = try wStore.tensor(name)
-            return QuantWeight(qOff: e.offset, sOff: e.scalesOffset!, isUInt4: e.dtype == "uint4_g32")
-        }
+        self.vocabSize = UInt32(wStore.manifest.textConfig.vocabSize)
 
         var lArr = [LayerOffsets]()
         for i in 0..<wStore.manifest.textConfig.numHiddenLayers {
+            let gate = try wStore.quantTensor("L\(i).mlp.gate")
+            let up = try wStore.quantTensor("L\(i).mlp.up")
+            guard gate.isUInt4 == up.isUInt4 else {
+                throw EmbedderError.mismatchedQuantDtypes("Layer \(i) mlp.gate and mlp.up must share quantization dtype")
+            }
             lArr.append(LayerOffsets(
                 index: i,
                 inputNorm: try wStore.tensor("L\(i).input_norm").offset,
                 postAttnNorm: try wStore.tensor("L\(i).post_attn_norm").offset,
                 qNorm: try wStore.tensor("L\(i).attn.q_norm").offset,
                 kNorm: try wStore.tensor("L\(i).attn.k_norm").offset,
-                attnQkv: try loadQ("L\(i).attn.qkv"),
-                attnO: try loadQ("L\(i).attn.o"),
-                mlpGate: try loadQ("L\(i).mlp.gate"),
-                mlpUp: try loadQ("L\(i).mlp.up"),
-                mlpDown: try loadQ("L\(i).mlp.down")
+                attnQkv: try wStore.quantTensor("L\(i).attn.qkv"),
+                attnO: try wStore.quantTensor("L\(i).attn.o"),
+                mlpGate: gate,
+                mlpUp: up,
+                mlpDown: try wStore.quantTensor("L\(i).mlp.down")
             ))
         }
         self.layers = lArr
@@ -248,20 +254,38 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         self.initSeconds = Double(d.components.seconds) + Double(d.components.attoseconds) * 1e-18
     }
 
+    /// Release lazily allocated Vision & Audio scratch buffers (reclaiming them to 0 B),
+    /// and optionally trim oversized backbone scratch back to initial baseline capacity.
+    public func releaseTransientMemory(resetBackboneArena: Bool = false) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        visionEncoder.releaseScratch()
+        audioEncoder.releaseScratch()
+        if resetBackboneArena {
+            try arena.trimMemory()
+        }
+    }
+
     // MARK: - Adaptive M1–M6 / NAX Quantized GEMM & SwiGLU Dispatch
 
     @inline(__always)
-    private func selectQMM(M: Int, N: Int, isUInt4: Bool) -> (MTLComputePipelineState, Int) {
+    private func selectQMM(M: Int, N: Int, isUInt4: Bool) throws -> (MTLComputePipelineState, Int) {
         if profile.useNAXKernels && profile.useNativeQuantMPP && M > profile.qmvMaxM {
-            let use128 = M >= 256
-            if isUInt4 {
-                return (use128 ? pipelines.qmmUInt4G32NAXM128 : pipelines.qmmUInt4G32NAX, use128 ? 128 : 64)
+            let kern: MetalPipelineLibrary.Kernel
+            let bm: Int
+            if M >= 256 {
+                bm = 128; kern = isUInt4 ? .qmmUInt4G32NAXM128 : .qmmInt8G32NAXM128
+            } else if M <= 24 {
+                bm = 16; kern = isUInt4 ? .qmmUInt4G32NAXM16 : .qmmInt8G32NAXM16
+            } else if M <= 48 {
+                bm = 32; kern = isUInt4 ? .qmmUInt4G32NAXM32 : .qmmInt8G32NAXM32
             } else {
-                return (use128 ? pipelines.qmmInt8G32NAXM128 : pipelines.qmmInt8G32NAX, use128 ? 128 : 64)
+                bm = 64; kern = isUInt4 ? .qmmUInt4G32NAX : .qmmInt8G32NAX
             }
+            return (try pipelines.pso(kern), bm)
         }
         if profile.useNAXKernels && M >= 256 {
-            return (isUInt4 ? pipelines.qmmUInt4G32M128 : pipelines.qmmInt8G32M128, 128)
+            return (try pipelines.pso(isUInt4 ? .qmmUInt4G32M128 : .qmmInt8G32M128), 128)
         }
         let bm: Int
         if M <= 24 {
@@ -271,33 +295,41 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         } else {
             bm = 64
         }
+        let kern: MetalPipelineLibrary.Kernel
         if isUInt4 {
             switch bm {
-            case 16: return (pipelines.qmmUInt4G32M16, 16)
-            case 32: return (pipelines.qmmUInt4G32M32, 32)
-            default: return (pipelines.qmmUInt4G32, 64)
+            case 16: kern = .qmmUInt4G32M16
+            case 32: kern = .qmmUInt4G32M32
+            default: kern = .qmmUInt4G32
             }
         } else {
             switch bm {
-            case 16: return (pipelines.qmmInt8G32M16, 16)
-            case 32: return (pipelines.qmmInt8G32M32, 32)
-            default: return (pipelines.qmmInt8G32, 64)
+            case 16: kern = .qmmInt8G32M16
+            case 32: kern = .qmmInt8G32M32
+            default: kern = .qmmInt8G32
             }
         }
+        return (try pipelines.pso(kern), bm)
     }
 
     @inline(__always)
-    private func selectSwiGLU(M: Int, isUInt4: Bool) -> (MTLComputePipelineState, Int) {
+    private func selectSwiGLU(M: Int, isUInt4: Bool) throws -> (MTLComputePipelineState, Int) {
         if profile.useNAXKernels && profile.useNativeQuantMPP && M > profile.qmvMaxM {
-            let use128 = M >= 256
-            if isUInt4 {
-                return (use128 ? pipelines.qmmSwiGLUUInt4G32NAXM128 : pipelines.qmmSwiGLUUInt4G32NAX, use128 ? 128 : 64)
+            let kern: MetalPipelineLibrary.Kernel
+            let bm: Int
+            if M >= 256 {
+                bm = 128; kern = isUInt4 ? .qmmSwiGLUUInt4G32NAXM128 : .qmmSwiGLUInt8G32NAXM128
+            } else if M <= 24 {
+                bm = 16; kern = isUInt4 ? .qmmSwiGLUUInt4G32NAXM16 : .qmmSwiGLUInt8G32NAXM16
+            } else if M <= 48 {
+                bm = 32; kern = isUInt4 ? .qmmSwiGLUUInt4G32NAXM32 : .qmmSwiGLUInt8G32NAXM32
             } else {
-                return (use128 ? pipelines.qmmSwiGLUInt8G32NAXM128 : pipelines.qmmSwiGLUInt8G32NAX, use128 ? 128 : 64)
+                bm = 64; kern = isUInt4 ? .qmmSwiGLUUInt4G32NAX : .qmmSwiGLUInt8G32NAX
             }
+            return (try pipelines.pso(kern), bm)
         }
         if profile.useNAXKernels && M >= 256 {
-            return (isUInt4 ? pipelines.qmmSwiGLUUInt4G32M128 : pipelines.qmmSwiGLUInt8G32M128, 128)
+            return (try pipelines.pso(isUInt4 ? .qmmSwiGLUUInt4G32M128 : .qmmSwiGLUInt8G32M128), 128)
         }
         let bm: Int
         if M <= 24 {
@@ -307,33 +339,35 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         } else {
             bm = 64
         }
+        let kern: MetalPipelineLibrary.Kernel
         if isUInt4 {
             switch bm {
-            case 16: return (pipelines.qmmSwiGLUUInt4G32M16, 16)
-            case 32: return (pipelines.qmmSwiGLUUInt4G32M32, 32)
-            default: return (pipelines.qmmSwiGLUUInt4G32, 64)
+            case 16: kern = .qmmSwiGLUUInt4G32M16
+            case 32: kern = .qmmSwiGLUUInt4G32M32
+            default: kern = .qmmSwiGLUUInt4G32
             }
         } else {
             switch bm {
-            case 16: return (pipelines.qmmSwiGLUInt8G32M16, 16)
-            case 32: return (pipelines.qmmSwiGLUInt8G32M32, 32)
-            default: return (pipelines.qmmSwiGLUInt8G32, 64)
+            case 16: kern = .qmmSwiGLUInt8G32M16
+            case 32: kern = .qmmSwiGLUInt8G32M32
+            default: kern = .qmmSwiGLUInt8G32
             }
         }
+        return (try pipelines.pso(kern), bm)
     }
 
     @inline(__always)
     private func dispatchQMM(
         enc: MTLComputeCommandEncoder,
         A: MTLBuffer, aOff: Int = 0,
-        W w: QuantWeight,
+        W w: MetalWeightStore.QuantWeight,
         resid: MTLBuffer, residOff: Int = 0,
         out: MTLBuffer, outOff: Int = 0,
         M: Int, N: Int, K: Int, addResidual: Bool = false
-    ) {
+    ) throws {
         var qp = QmmParams(M: UInt32(M), N: UInt32(N), K: UInt32(K), addResidual: addResidual ? 1 : 0)
         if M <= profile.qmvMaxM {
-            enc.setComputePipelineState(w.isUInt4 ? pipelines.qmvUInt4G32 : pipelines.qmvInt8G32)
+            enc.setComputePipelineState(try pipelines.pso(w.isUInt4 ? .qmvUInt4G32 : .qmvInt8G32))
             enc.setBuffer(A, offset: aOff, index: 0)
             enc.setBuffer(store.buffer, offset: w.qOff, index: 1)
             enc.setBuffer(store.buffer, offset: w.sOff, index: 2)
@@ -346,7 +380,21 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             )
             return
         }
-        let (pso, bm) = selectQMM(M: M, N: N, isUInt4: w.isUInt4)
+        if M <= profile.batchedQmvMaxM {
+            enc.setComputePipelineState(try pipelines.pso(w.isUInt4 ? .qmvBatchUInt4G32 : .qmvBatchInt8G32))
+            enc.setBuffer(A, offset: aOff, index: 0)
+            enc.setBuffer(store.buffer, offset: w.qOff, index: 1)
+            enc.setBuffer(store.buffer, offset: w.sOff, index: 2)
+            enc.setBuffer(resid, offset: residOff, index: 3)
+            enc.setBuffer(out, offset: outOff, index: 4)
+            enc.setBytes(&qp, length: MemoryLayout<QmmParams>.size, index: 5)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (N + 3) / 4, height: (M + 15) / 16, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return
+        }
+        let (pso, bm) = try selectQMM(M: M, N: N, isUInt4: w.isUInt4)
         enc.setComputePipelineState(pso)
         enc.setBuffer(A, offset: aOff, index: 0)
         enc.setBuffer(store.buffer, offset: w.qOff, index: 1)
@@ -364,14 +412,13 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
     private func dispatchSwiGLU(
         enc: MTLComputeCommandEncoder,
         A: MTLBuffer, aOff: Int = 0,
-        gate: QuantWeight, up: QuantWeight,
+        gate: MetalWeightStore.QuantWeight, up: MetalWeightStore.QuantWeight,
         out: MTLBuffer, outOff: Int = 0,
         M: Int, N: Int, K: Int
-    ) {
-        precondition(gate.isUInt4 == up.isUInt4)
+    ) throws {
         var qp = QmmParams(M: UInt32(M), N: UInt32(N), K: UInt32(K), addResidual: 0)
         if M <= profile.qmvMaxM {
-            enc.setComputePipelineState(gate.isUInt4 ? pipelines.qmvSwiGLUUInt4G32 : pipelines.qmvSwiGLUInt8G32)
+            enc.setComputePipelineState(try pipelines.pso(gate.isUInt4 ? .qmvSwiGLUUInt4G32 : .qmvSwiGLUInt8G32))
             enc.setBuffer(A, offset: aOff, index: 0)
             enc.setBuffer(store.buffer, offset: gate.qOff, index: 1)
             enc.setBuffer(store.buffer, offset: gate.sOff, index: 2)
@@ -385,7 +432,22 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             )
             return
         }
-        let (pso, bm) = selectSwiGLU(M: M, isUInt4: gate.isUInt4)
+        if M <= profile.batchedQmvMaxM {
+            enc.setComputePipelineState(try pipelines.pso(gate.isUInt4 ? .qmvBatchSwiGLUUInt4G32 : .qmvBatchSwiGLUInt8G32))
+            enc.setBuffer(A, offset: aOff, index: 0)
+            enc.setBuffer(store.buffer, offset: gate.qOff, index: 1)
+            enc.setBuffer(store.buffer, offset: gate.sOff, index: 2)
+            enc.setBuffer(store.buffer, offset: up.qOff, index: 3)
+            enc.setBuffer(store.buffer, offset: up.sOff, index: 4)
+            enc.setBuffer(out, offset: outOff, index: 5)
+            enc.setBytes(&qp, length: MemoryLayout<QmmParams>.size, index: 6)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (N + 3) / 4, height: (M + 7) / 8, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return
+        }
+        let (pso, bm) = try selectSwiGLU(M: M, isUInt4: gate.isUInt4)
         enc.setComputePipelineState(pso)
         enc.setBuffer(A, offset: aOff, index: 0)
         enc.setBuffer(store.buffer, offset: gate.qOff, index: 1)
@@ -403,15 +465,25 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
     // MARK: - Tower Pre-Encoding Helpers
 
     public func encodeImage(_ input: ImageInput) throws -> EncodedImageBuffer {
+        let prep = try MetalVisionEncoder.prepareCPU(
+            rgb: input.rgb, width: input.width, height: input.height, geometry: input.geometry
+        )
         lock.lock()
         defer { lock.unlock() }
-        return try visionEncoder.encode(rgb: input.rgb, width: input.width, height: input.height, geometry: input.geometry)
+        let (cmd, outBuf, ds0Buf, ds1Buf) = try visionEncoder.enqueueEncode(prepared: prep, useDedicatedStaging: false)
+        cmd.waitUntilCompleted()
+        let gpuMs = try MetalPipelineLibrary.verifyCompleted(cmd, stage: "BidirLMMetalEmbedder.encodeImage")
+        return EncodedImageBuffer(buffer: outBuf, deepstack0: ds0Buf, deepstack1: ds1Buf, geometry: prep.geometry, gpuMs: gpuMs)
     }
 
     public func encodeAudio(_ input: AudioInput) throws -> EncodedAudioBuffer {
+        let prep = try MetalAudioEncoder.prepareCPU(samples16k: input.samples16k)
         lock.lock()
         defer { lock.unlock() }
-        return try audioEncoder.encode(samples16k: input.samples16k)
+        let (cmd, outBuf) = try audioEncoder.enqueueEncode(prepared: prep, useDedicatedStaging: false)
+        cmd.waitUntilCompleted()
+        let gpuMs = try MetalPipelineLibrary.verifyCompleted(cmd, stage: "BidirLMMetalEmbedder.encodeAudio")
+        return EncodedAudioBuffer(buffer: outBuf, numTokens: prep.totalTokens, melFrames: prep.numFrames, gpuMs: gpuMs)
     }
 
     // MARK: - High-Level Embedding API
@@ -420,34 +492,46 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         try embedBatch([.text(text, prompt: prompt)], normalize: normalize)[0]
     }
 
-    public func embedImage(_ input: ImageInput, prompt: String? = nil, normalize: Bool = false) throws -> EmbeddingResult {
-        try embedBatch([.image(input, prompt: prompt)], normalize: normalize)[0]
+    public func embedImage(_ input: ImageInput, normalize: Bool = false) throws -> EmbeddingResult {
+        try embedBatch([.image(input)], normalize: normalize)[0]
     }
 
-    public func embedImage(encoded: EncodedImageBuffer, prompt: String? = nil, normalize: Bool = false) throws -> EmbeddingResult {
-        try embedBatch([.encodedImage(encoded, prompt: prompt)], normalize: normalize)[0]
+    public func embedImage(encoded: EncodedImageBuffer, normalize: Bool = false) throws -> EmbeddingResult {
+        try embedBatch([.encodedImage(encoded)], normalize: normalize)[0]
     }
 
-    public func embedAudio(_ input: AudioInput, prompt: String? = nil, normalize: Bool = false) throws -> EmbeddingResult {
-        try embedBatch([.audio(input, prompt: prompt)], normalize: normalize)[0]
+    public func embedAudio(_ input: AudioInput, normalize: Bool = false) throws -> EmbeddingResult {
+        try embedBatch([.audio(input)], normalize: normalize)[0]
     }
 
-    public func embedAudio(encoded: EncodedAudioBuffer, prompt: String? = nil, normalize: Bool = false) throws -> EmbeddingResult {
-        try embedBatch([.encodedAudio(encoded, prompt: prompt)], normalize: normalize)[0]
+    public func embedAudio(encoded: EncodedAudioBuffer, normalize: Bool = false) throws -> EmbeddingResult {
+        try embedBatch([.encodedAudio(encoded)], normalize: normalize)[0]
     }
 
     public func embedMultimodal(_ parts: [MultimodalPart], prompt: String? = nil, normalize: Bool = false) throws -> EmbeddingResult {
         try embedBatch([EmbedRequest(parts: parts, prompt: prompt)], normalize: normalize)[0]
     }
 
-    /// True packed variable-length GPU batch embedding across arbitrary text, image, audio, and mixed requests!
-    /// Packs all items end-to-end with zero padding tokens, executes the entire 28-layer bidirectional
-    /// backbone in ONE single `MTLCommandBuffer`, and mean-pools per sequence on GPU.
+    private enum ResolvedImage {
+        case preEncoded(EncodedImageBuffer)
+        case raw(batchIdx: Int, prep: MetalVisionEncoder.PreparedCPU)
+    }
+
+    private enum ResolvedAudio {
+        case preEncoded(EncodedAudioBuffer)
+        case raw(batchIdx: Int, prep: MetalAudioEncoder.PreparedCPU)
+    }
+
+    /// True packed variable-length GPU batch embedding across arbitrary text, image, audio, and mixed requests.
+    ///
+    /// Runs all CPU preprocessing (tokenization, WhisperMel STFT, bicubic coeff tables, M-RoPE) outside the
+    /// GPU lock, submits any raw Vision/Audio tower command buffers asynchronously on the FIFO command queue
+    /// (zero CPU stall between towers and backbone), executes the entire 28-layer bidirectional backbone in
+    /// one command buffer, and waits once at the end with full GPU status verification.
     public func embedBatch(_ requests: [EmbedRequest], normalize: Bool = false) throws -> [EmbeddingResult] {
         guard !requests.isEmpty else { return [] }
-        lock.lock()
-        defer { lock.unlock() }
 
+        // --- Stage 1: Pure CPU preparation (OUTSIDE GPU lock) ---
         let B = requests.count
         var allIds = [Int32]()
         var allImgMap = [Int32]()
@@ -459,10 +543,10 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         var segEnds = [UInt32]()
         var segments = [(Int, Int)]()
 
-        var allEncodedImages = [EncodedImageBuffer]()
-        var allEncodedAudios = [EncodedAudioBuffer]()
-        var perItemVisionMs = [Double](repeating: 0, count: B)
-        var perItemAudioMs = [Double](repeating: 0, count: B)
+        var resolvedImages = [ResolvedImage]()
+        var resolvedAudios = [ResolvedAudio]()
+        var rawImageCount = 0
+        var rawAudioCount = 0
 
         var globalImgTokOffset: Int32 = 0
         var globalAudTokOffset: Int32 = 0
@@ -474,20 +558,22 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
                 case .text(let s):
                     promptParts.append(.text(s))
                 case .image(let imgIn):
-                    let enc = try visionEncoder.encode(rgb: imgIn.rgb, width: imgIn.width, height: imgIn.height, geometry: imgIn.geometry)
-                    perItemVisionMs[bIdx] += enc.gpuMs
-                    allEncodedImages.append(enc)
-                    promptParts.append(.image(numTokens: enc.numTokens, gridTHW: enc.gridTHW))
+                    let prep = try MetalVisionEncoder.prepareCPU(
+                        rgb: imgIn.rgb, width: imgIn.width, height: imgIn.height, geometry: imgIn.geometry
+                    )
+                    resolvedImages.append(.raw(batchIdx: bIdx, prep: prep))
+                    rawImageCount += 1
+                    promptParts.append(.image(numTokens: prep.geometry.numTokens, gridTHW: prep.geometry.gridTHW))
                 case .encodedImage(let enc):
-                    allEncodedImages.append(enc)
+                    resolvedImages.append(.preEncoded(enc))
                     promptParts.append(.image(numTokens: enc.numTokens, gridTHW: enc.gridTHW))
                 case .audio(let audIn):
-                    let enc = try audioEncoder.encode(samples16k: audIn.samples16k)
-                    perItemAudioMs[bIdx] += enc.gpuMs
-                    allEncodedAudios.append(enc)
-                    promptParts.append(.audio(numTokens: enc.numTokens))
+                    let prep = try MetalAudioEncoder.prepareCPU(samples16k: audIn.samples16k)
+                    resolvedAudios.append(.raw(batchIdx: bIdx, prep: prep))
+                    rawAudioCount += 1
+                    promptParts.append(.audio(numTokens: prep.totalTokens))
                 case .encodedAudio(let enc):
-                    allEncodedAudios.append(enc)
+                    resolvedAudios.append(.preEncoded(enc))
                     promptParts.append(.audio(numTokens: enc.numTokens))
                 }
             }
@@ -520,8 +606,46 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         let (cos16, sin16) = try MRoPE.computeCosSinFloat16(posT: allPosT, posH: allPosH, posW: allPosW)
         let tiles = VarlenTileDesc.build(segments: segments, blockRows: 32)
 
-        arena.ensureSeqCapacity(S)
-        arena.ensureBatchAndTileCapacity(batch: B, tiles: tiles.count)
+        // --- Stage 2: GPU Encoding & Pipelined FIFO Submission (INSIDE GPU lock) ---
+        lock.lock()
+        defer { lock.unlock() }
+
+        var allEncodedImages = [(buf: MTLBuffer, ds0: MTLBuffer, ds1: MTLBuffer, numTokens: Int)]()
+        var allEncodedAudios = [(buf: MTLBuffer, numTokens: Int)]()
+        var pendingVisionCmds = [(batchIdx: Int, cmd: MTLCommandBuffer)]()
+        var pendingAudioCmds = [(batchIdx: Int, cmd: MTLCommandBuffer)]()
+
+        // Use dedicated host-shared staging buffers when >1 raw image/audio runs asynchronously in one batch
+        let dedicatedVisStaging = rawImageCount > 1
+        for item in resolvedImages {
+            switch item {
+            case .preEncoded(let enc):
+                allEncodedImages.append((enc.buffer, enc.deepstack0, enc.deepstack1, enc.numTokens))
+            case .raw(let bIdx, let prep):
+                let (cmd, outBuf, ds0Buf, ds1Buf) = try visionEncoder.enqueueEncode(
+                    prepared: prep, useDedicatedStaging: dedicatedVisStaging
+                )
+                pendingVisionCmds.append((bIdx, cmd))
+                allEncodedImages.append((outBuf, ds0Buf, ds1Buf, prep.geometry.numTokens))
+            }
+        }
+
+        let dedicatedAudStaging = rawAudioCount > 1
+        for item in resolvedAudios {
+            switch item {
+            case .preEncoded(let enc):
+                allEncodedAudios.append((enc.buffer, enc.numTokens))
+            case .raw(let bIdx, let prep):
+                let (cmd, outBuf) = try audioEncoder.enqueueEncode(
+                    prepared: prep, useDedicatedStaging: dedicatedAudStaging
+                )
+                pendingAudioCmds.append((bIdx, cmd))
+                allEncodedAudios.append((outBuf, prep.totalTokens))
+            }
+        }
+
+        try arena.ensureSeqCapacity(S)
+        try arena.ensureBatchAndTileCapacity(batch: B, tiles: tiles.count)
 
         memcpy(arena.inputIds.contents(), allIds, S * 4)
         memcpy(arena.imgMap.contents(), allImgMap, S * 4)
@@ -536,7 +660,7 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             throw EmbedderError.commandBufferFailed
         }
 
-        // Resolve multimodal GPU buffers (zero-copy when <= 1 image / <= 1 audio, GPU blit concat when > 1!)
+        // Resolve multimodal GPU buffers (zero-copy when <= 1 image / <= 1 audio, GPU blit concat when > 1)
         let hasImages = !allEncodedImages.isEmpty
         let imgBuf: MTLBuffer
         let ds0Buf: MTLBuffer
@@ -546,27 +670,28 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             ds0Buf = arena.dummyHalf
             ds1Buf = arena.dummyHalf
         } else if allEncodedImages.count == 1 {
-            imgBuf = allEncodedImages[0].buffer
-            ds0Buf = allEncodedImages[0].deepstack0
-            ds1Buf = allEncodedImages[0].deepstack1
+            imgBuf = allEncodedImages[0].buf
+            ds0Buf = allEncodedImages[0].ds0
+            ds1Buf = allEncodedImages[0].ds1
         } else {
             let totalBytes = Int(globalImgTokOffset) * 2048 * 2
             if arena.multiImgConcat.length < totalBytes {
-                arena.multiImgConcat = device.makeBuffer(length: totalBytes, options: .storageModePrivate)!
-                arena.multiDS0Concat = device.makeBuffer(length: totalBytes, options: .storageModePrivate)!
-                arena.multiDS1Concat = device.makeBuffer(length: totalBytes, options: .storageModePrivate)!
+                arena.multiImgConcat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiImgConcat")
+                arena.multiDS0Concat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiDS0Concat")
+                arena.multiDS1Concat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiDS1Concat")
             }
-            if let blit = cmd.makeBlitCommandEncoder() {
-                var dstOff = 0
-                for im in allEncodedImages {
-                    let bytes = im.numTokens * 2048 * 2
-                    blit.copy(from: im.buffer, sourceOffset: 0, to: arena.multiImgConcat, destinationOffset: dstOff, size: bytes)
-                    blit.copy(from: im.deepstack0, sourceOffset: 0, to: arena.multiDS0Concat, destinationOffset: dstOff, size: bytes)
-                    blit.copy(from: im.deepstack1, sourceOffset: 0, to: arena.multiDS1Concat, destinationOffset: dstOff, size: bytes)
-                    dstOff += bytes
-                }
-                blit.endEncoding()
+            guard let blit = cmd.makeBlitCommandEncoder() else {
+                throw EmbedderError.commandBufferFailed
             }
+            var dstOff = 0
+            for im in allEncodedImages {
+                let bytes = im.numTokens * 2048 * 2
+                blit.copy(from: im.buf, sourceOffset: 0, to: arena.multiImgConcat, destinationOffset: dstOff, size: bytes)
+                blit.copy(from: im.ds0, sourceOffset: 0, to: arena.multiDS0Concat, destinationOffset: dstOff, size: bytes)
+                blit.copy(from: im.ds1, sourceOffset: 0, to: arena.multiDS1Concat, destinationOffset: dstOff, size: bytes)
+                dstOff += bytes
+            }
+            blit.endEncoding()
             imgBuf = arena.multiImgConcat
             ds0Buf = arena.multiDS0Concat
             ds1Buf = arena.multiDS1Concat
@@ -576,31 +701,39 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         if allEncodedAudios.isEmpty {
             audBuf = arena.dummyHalf
         } else if allEncodedAudios.count == 1 {
-            audBuf = allEncodedAudios[0].buffer
+            audBuf = allEncodedAudios[0].buf
         } else {
             let totalBytes = Int(globalAudTokOffset) * 2048 * 2
             if arena.multiAudConcat.length < totalBytes {
-                arena.multiAudConcat = device.makeBuffer(length: totalBytes, options: .storageModePrivate)!
+                arena.multiAudConcat = try MetalPipelineLibrary.makeBufferChecked(device: device, length: totalBytes, options: .storageModePrivate, label: "backbone.multiAudConcat")
             }
-            if let blit = cmd.makeBlitCommandEncoder() {
-                var dstOff = 0
-                for au in allEncodedAudios {
-                    let bytes = au.numTokens * 2048 * 2
-                    blit.copy(from: au.buffer, sourceOffset: 0, to: arena.multiAudConcat, destinationOffset: dstOff, size: bytes)
-                    dstOff += bytes
-                }
-                blit.endEncoding()
+            guard let blit = cmd.makeBlitCommandEncoder() else {
+                throw EmbedderError.commandBufferFailed
             }
+            var dstOff = 0
+            for au in allEncodedAudios {
+                let bytes = au.numTokens * 2048 * 2
+                blit.copy(from: au.buf, sourceOffset: 0, to: arena.multiAudConcat, destinationOffset: dstOff, size: bytes)
+                dstOff += bytes
+            }
+            blit.endEncoding()
             audBuf = arena.multiAudConcat
         }
+
+        let psoEmbed = try pipelines.pso(.embedInt8MultimodalScatter)
+        let psoRMS = try pipelines.pso(.fusedAddRMSNorm)
+        let psoQKNorm = try pipelines.pso(.attnQKNormMRoPEScatter)
+        let psoFA2 = try pipelines.pso(.flashAttn2BidirBackbone)
+        let psoPool = try pipelines.pso(.meanPoolVarlen)
+        let psoDSAdd: MTLComputePipelineState? = hasImages ? try pipelines.pso(.deepstackVisualAdd) : nil
 
         guard let enc = cmd.makeComputeCommandEncoder() else {
             throw EmbedderError.commandBufferFailed
         }
 
         // 1. Token embedding lookup + GPU vision & audio feature scatter -> arena.resid [S, 2048]
-        var embP = EmbedParams(S: UInt32(S), H: 2048)
-        enc.setComputePipelineState(pipelines.embedInt8MultimodalScatter)
+        var embP = EmbedParams(S: UInt32(S), H: 2048, vocabSize: vocabSize)
+        enc.setComputePipelineState(psoEmbed)
         enc.setBuffer(arena.inputIds, offset: 0, index: 0)
         enc.setBuffer(store.buffer, offset: embedQOff, index: 1)
         enc.setBuffer(store.buffer, offset: embedSOff, index: 2)
@@ -621,10 +754,9 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
 
         // 2. 28 Bidirectional Qwen3 Transformer Layers + DeepStack injection after layers 0 & 1
         for L in layers {
-            // input_layernorm (addDelta = 0 on layer 0 & right after DeepStack; otherwise fused with previous layer's MLP delta!)
             let addPrevMlp = (L.index > 0) && !(hasImages && (L.index == 1 || L.index == 2))
             var rnIn = RmsNormParams(S: UInt32(S), H: 2048, addDelta: addPrevMlp ? 1 : 0, eps: rmsEps)
-            enc.setComputePipelineState(pipelines.fusedAddRMSNorm)
+            enc.setComputePipelineState(psoRMS)
             enc.setBuffer(arena.resid, offset: 0, index: 0)
             enc.setBuffer(arena.blockDelta, offset: 0, index: 1)
             enc.setBuffer(store.buffer, offset: L.inputNorm, index: 2)
@@ -632,15 +764,13 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             enc.setBytes(&rnIn, length: MemoryLayout<RmsNormParams>.size, index: 4)
             enc.dispatchThreadgroups(MTLSize(width: S, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-            // Fused QKV projection [S, 2048] -> [S, 4096]
-            dispatchQMM(
+            try dispatchQMM(
                 enc: enc, A: arena.normed, W: L.attnQkv,
                 resid: arena.resid, out: arena.attnQkv.buffer, outOff: arena.attnQkv.offset,
                 M: S, N: 4096, K: H
             )
 
-            // Q/K RMSNorm + 128-dim Interleaved M-RoPE + Head-Major Scatter
-            enc.setComputePipelineState(pipelines.attnQKNormMRoPEScatter)
+            enc.setComputePipelineState(psoQKNorm)
             enc.setBuffer(arena.attnQkv.buffer, offset: arena.attnQkv.offset, index: 0)
             enc.setBuffer(store.buffer, offset: L.qNorm, index: 1)
             enc.setBuffer(store.buffer, offset: L.kNorm, index: 2)
@@ -652,8 +782,7 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             enc.setBytes(&attnP, length: MemoryLayout<BackboneAttnParams>.size, index: 8)
             enc.dispatchThreadgroups(MTLSize(width: 24, height: S, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
-            // Packed Variable-Length Bidirectional MPP FlashAttention-2
-            enc.setComputePipelineState(pipelines.flashAttn2BidirBackbone)
+            enc.setComputePipelineState(psoFA2)
             enc.setBuffer(arena.attnQ.buffer, offset: arena.attnQ.offset, index: 0)
             enc.setBuffer(arena.attnK.buffer, offset: arena.attnK.offset, index: 1)
             enc.setBuffer(arena.attnV.buffer, offset: arena.attnV.offset, index: 2)
@@ -662,16 +791,14 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             enc.setBytes(&attnP, length: MemoryLayout<BackboneAttnParams>.size, index: 5)
             enc.dispatchThreadgroups(MTLSize(width: tiles.count, height: 16, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
-            // o_proj -> arena.blockDelta [S, 2048]
-            dispatchQMM(
+            try dispatchQMM(
                 enc: enc, A: arena.attnOut.buffer, aOff: arena.attnOut.offset, W: L.attnO,
                 resid: arena.resid, out: arena.blockDelta,
                 M: S, N: H, K: H
             )
 
-            // Fused resid += attn_delta + post_attention_layernorm -> arena.normed
             var rnPost = RmsNormParams(S: UInt32(S), H: 2048, addDelta: 1, eps: rmsEps)
-            enc.setComputePipelineState(pipelines.fusedAddRMSNorm)
+            enc.setComputePipelineState(psoRMS)
             enc.setBuffer(arena.resid, offset: 0, index: 0)
             enc.setBuffer(arena.blockDelta, offset: 0, index: 1)
             enc.setBuffer(store.buffer, offset: L.postAttnNorm, index: 2)
@@ -679,25 +806,21 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
             enc.setBytes(&rnPost, length: MemoryLayout<RmsNormParams>.size, index: 4)
             enc.dispatchThreadgroups(MTLSize(width: S, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-            // Fused SwiGLU MLP: silu(gate(normed)) * up(normed) -> arena.mlpMid [S, 6144]
-            dispatchSwiGLU(
+            try dispatchSwiGLU(
                 enc: enc, A: arena.normed, gate: L.mlpGate, up: L.mlpUp,
                 out: arena.mlpMid.buffer, outOff: arena.mlpMid.offset,
                 M: S, N: inter, K: H
             )
 
-            // MLP down_proj: add directly into resid on DeepStack layers (0, 1) so DeepStack adds cleanly,
-            // otherwise write to blockDelta and fuse into next layer's input_layernorm!
             let isDSLayer = hasImages && (L.index == 0 || L.index == 1)
-            dispatchQMM(
+            try dispatchQMM(
                 enc: enc, A: arena.mlpMid.buffer, aOff: arena.mlpMid.offset, W: L.mlpDown,
                 resid: arena.resid, out: isDSLayer ? arena.resid : arena.blockDelta,
                 M: S, N: H, K: inter, addResidual: isDSLayer
             )
 
-            // DeepStack visual injection after text layers 0 & 1!
-            if isDSLayer {
-                enc.setComputePipelineState(pipelines.deepstackVisualAdd)
+            if isDSLayer, let psoDSAdd {
+                enc.setComputePipelineState(psoDSAdd)
                 enc.setBuffer(arena.resid, offset: 0, index: 0)
                 enc.setBuffer(arena.imgMap, offset: 0, index: 1)
                 enc.setBuffer(L.index == 0 ? ds0Buf : ds1Buf, offset: 0, index: 2)
@@ -708,7 +831,7 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
 
         // 3. Final resid += last_mlp_delta + F.norm -> arena.normed [S, 2048]
         var rnFinal = RmsNormParams(S: UInt32(S), H: 2048, addDelta: 1, eps: rmsEps)
-        enc.setComputePipelineState(pipelines.fusedAddRMSNorm)
+        enc.setComputePipelineState(psoRMS)
         enc.setBuffer(arena.resid, offset: 0, index: 0)
         enc.setBuffer(arena.blockDelta, offset: 0, index: 1)
         enc.setBuffer(store.buffer, offset: finalNormOff, index: 2)
@@ -718,7 +841,7 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
 
         // 4. Mean pooling across packed segments -> arena.pooledOutFP32 [B, 2048] float
         var poolP = PoolParams(batchSize: UInt32(B), H: 2048)
-        enc.setComputePipelineState(pipelines.meanPoolVarlen)
+        enc.setComputePipelineState(psoPool)
         enc.setBuffer(arena.normed, offset: 0, index: 0)
         enc.setBuffer(arena.segStarts, offset: 0, index: 1)
         enc.setBuffer(arena.segEnds, offset: 0, index: 2)
@@ -727,10 +850,19 @@ public final class BidirLMMetalEmbedder: @unchecked Sendable {
         enc.dispatchThreadgroups(MTLSize(width: 16, height: B, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.endEncoding()
-        cmd.commit()
-        cmd.waitUntilCompleted()
 
-        let totalBackboneMs = (cmd.gpuEndTime - cmd.gpuStartTime) * 1000.0
+        // Single wait point for all queued FIFO command buffers + full status verification
+        let totalBackboneMs = try MetalPipelineLibrary.commitAndWait(cmd, stage: "BidirLMMetalEmbedder.backbone")
+
+        var perItemVisionMs = [Double](repeating: 0, count: B)
+        for (bIdx, vCmd) in pendingVisionCmds {
+            perItemVisionMs[bIdx] += try MetalPipelineLibrary.verifyCompleted(vCmd, stage: "BidirLMMetalEmbedder.vision")
+        }
+        var perItemAudioMs = [Double](repeating: 0, count: B)
+        for (bIdx, aCmd) in pendingAudioCmds {
+            perItemAudioMs[bIdx] += try MetalPipelineLibrary.verifyCompleted(aCmd, stage: "BidirLMMetalEmbedder.audio")
+        }
+
         let perItemBbMs = totalBackboneMs / Double(B)
         let outPtr = arena.pooledOutFP32.contents().bindMemory(to: Float.self, capacity: B * 2048)
 

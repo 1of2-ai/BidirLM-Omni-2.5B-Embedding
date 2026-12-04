@@ -24,7 +24,7 @@ for src in "$SHADER_DIR"/*.metal; do
   name="$(basename "$src" .metal)"
   air="$TMP_DIR/$name.air"
   echo "Compiling $name.metal (Metal 4.0 + MPP, macOS ${MIN_OS}+, -O3)..."
-  xcrun -sdk macosx metal -std=metal4.0 -mmacosx-version-min="$MIN_OS" -O3 -c "$src" -o "$air"
+  xcrun -sdk macosx metal -std=metal4.0 -mmacosx-version-min="$MIN_OS" -I "$SHADER_DIR" -O3 -c "$src" -o "$air"
   AIRS+=("$air")
 done
 
@@ -36,7 +36,8 @@ if [ "$VERIFY_ARCHS" -eq 1 ]; then
   echo "=== Verifying metallib header (target macOS ${MIN_OS}) ==="
   xcrun -sdk macosx metal-readobj --headers "$OUT_LIB" | grep -E "PlatformMajor|PlatformMinor|PlatformUpdate|MetalMajorVersion|MetalMinorVersion" | head -n 10
 
-  echo "=== Verifying offline native translation across M1..M6 GPUs ==="
+  echo "=== Verifying offline native translation for all non-MPP kernels across M1..M6 ==="
+  echo "    (Note: MPP cooperative-tensor kernels are driver-lowered at runtime and verified by MetalKernelTests.)"
   cat > "$TMP_DIR/non_mpp.mtlp-json" <<'JSON'
 {
   "pipelines": {
@@ -45,6 +46,10 @@ if [ "$VERIFY_ARCHS" -eq 1 ]; then
       {"compute_function": "qmv_uint4_g32"},
       {"compute_function": "qmv_swiglu_int8_g32"},
       {"compute_function": "qmv_swiglu_uint4_g32"},
+      {"compute_function": "qmv_batch_int8_g32"},
+      {"compute_function": "qmv_batch_uint4_g32"},
+      {"compute_function": "qmv_batch_swiglu_int8_g32"},
+      {"compute_function": "qmv_batch_swiglu_uint4_g32"},
       {"compute_function": "attn_qknorm_mrope_scatter"},
       {"compute_function": "tower_qkv_split"},
       {"compute_function": "audio_conv2d_s2_c1"},
@@ -63,8 +68,11 @@ if [ "$VERIFY_ARCHS" -eq 1 ]; then
   }
 }
 JSON
-  for arch in applegpu_g13s applegpu_g14s applegpu_g15s applegpu_g16s applegpu_g17s applegpu_g18g; do
-    xcrun -sdk macosx metal-tt -arch "$arch" -macos-version-min 27.0 "$OUT_LIB" "$TMP_DIR/non_mpp.mtlp-json" -o "$TMP_DIR/${arch}.bin"
-    echo "  [OK] $arch -> $(stat -f%z "$TMP_DIR/${arch}.bin") bytes"
+  # M1..M5 translate against macOS 26.2 deployment target; M6 (applegpu_g18g) requires macOS 27.0+
+  for arch in applegpu_g13s applegpu_g14s applegpu_g15s applegpu_g16s applegpu_g17s; do
+    xcrun -sdk macosx metal-tt -arch "$arch" -macos-version-min 26.2 "$OUT_LIB" "$TMP_DIR/non_mpp.mtlp-json" -o "$TMP_DIR/${arch}.bin"
+    echo "  [OK] $arch (macOS 26.2) -> $(stat -f%z "$TMP_DIR/${arch}.bin") bytes"
   done
+  xcrun -sdk macosx metal-tt -arch applegpu_g18g -macos-version-min 27.0 "$OUT_LIB" "$TMP_DIR/non_mpp.mtlp-json" -o "$TMP_DIR/applegpu_g18g.bin"
+  echo "  [OK] applegpu_g18g (macOS 27.0) -> $(stat -f%z "$TMP_DIR/applegpu_g18g.bin") bytes"
 fi

@@ -8,7 +8,9 @@ using namespace metal;
 // ============================================================================
 struct EmbedParams {
     uint S;
-    uint H; // 2048
+    uint H;         // 2048
+    uint vocabSize; // 151936
+    uint reserved;
 };
 
 kernel void embed_int8_multimodal_scatter(
@@ -37,7 +39,12 @@ kernel void embed_int8_multimodal_scatter(
         out_embeds[t * p.H + d] = aud_embeds[(uint)auRow * p.H + d];
         return;
     }
-    uint tid = (uint)input_ids[t];
+    int32_t rawId = input_ids[t];
+    if (rawId < 0 || (uint)rawId >= p.vocabSize) {
+        out_embeds[t * p.H + d] = half(0.0h);
+        return;
+    }
+    uint tid = (uint)rawId;
     half sc = emb_scale[tid];
     out_embeds[t * p.H + d] = half(emb_q[tid * p.H + d]) * sc;
 }

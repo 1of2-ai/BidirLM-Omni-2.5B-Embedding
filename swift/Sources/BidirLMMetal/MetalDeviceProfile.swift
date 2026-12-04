@@ -55,11 +55,13 @@ public struct MetalDeviceProfile: Sendable, Equatable {
     public let naxMode: NAXKernelMode
 
     public let qmvMaxM: Int
+    public let batchedQmvMaxM: Int
     public let preferBM64OnNarrowN: Bool
     public let useLowRegFallback: Bool
     public let useNAXKernels: Bool
     public let useNativeQuantMPP: Bool
     public let defaultInitialMaxSeq: Int
+    public let maxAudioConvBatchChunks: Int
 
     public init(
         deviceName: String,
@@ -75,18 +77,25 @@ public struct MetalDeviceProfile: Sendable, Equatable {
         self.naxMode = naxMode
 
         let isNAX = (tier == .neuralAccelerator)
+        let useNative = isNAX && (naxMode != .tiled)
         self.useNAXKernels = isNAX
         self.useLowRegFallback = (tier == .legacyStaticReg)
         self.qmvMaxM = isNAX ? 8 : 4
+        // Multi-row batched QMV saturates wide GPUs on short sequences (`5 <= M <= 16`)
+        // without reloading weight matrices per token or starving cores at 32 TGs.
+        self.batchedQmvMaxM = useNative ? 8 : 16
         self.preferBM64OnNarrowN = (scale == .base)
-        self.useNativeQuantMPP = isNAX && (naxMode != .tiled)
+        self.useNativeQuantMPP = useNative
 
         if workingSetGiB <= 8.5 {
             self.defaultInitialMaxSeq = 512
+            self.maxAudioConvBatchChunks = 1
         } else if workingSetGiB <= 28.0 {
             self.defaultInitialMaxSeq = 1024
+            self.maxAudioConvBatchChunks = 2
         } else {
             self.defaultInitialMaxSeq = 2048
+            self.maxAudioConvBatchChunks = 2
         }
     }
 
@@ -149,6 +158,6 @@ public struct MetalDeviceProfile: Sendable, Equatable {
 
     public var summary: String {
         let naxStr = useNAXKernels ? (useNativeQuantMPP ? "NAX-native" : "NAX-tiled") : "MPP-tiled"
-        return "\(deviceName) [tier=\(tier.rawValue), scale=\(scale.rawValue), ws=\(String(format: "%.1f", workingSetGiB))GiB, qmm=\(naxStr), qmvMaxM=\(qmvMaxM), initMaxSeq=\(defaultInitialMaxSeq)]"
+        return "\(deviceName) [tier=\(tier.rawValue), scale=\(scale.rawValue), ws=\(String(format: "%.1f", workingSetGiB))GiB, qmm=\(naxStr), qmvMaxM=\(qmvMaxM), batchQmvMaxM=\(batchedQmvMaxM), initMaxSeq=\(defaultInitialMaxSeq)]"
     }
 }
