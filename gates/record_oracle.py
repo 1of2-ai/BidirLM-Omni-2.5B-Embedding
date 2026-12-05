@@ -51,7 +51,7 @@ def main() -> None:
     oracle_items: list[dict[str, Any]] = []
 
     # 1. Record per-image vision tower + DeepStack outputs in authoritative FP32
-    #    (matching H2O-Lightning-4B G1: BF16 ViT loses precision in blocks 10-23 where residuals reach 2800+)
+    #    (BF16 ViT loses precision in blocks 10-23 where residuals reach 2800+)
     vision_meta: dict[str, Any] = {}
     visual_fp32 = model.visual.to(device="cpu", dtype=torch.float32)
     for img_name, rel_path in images_map.items():

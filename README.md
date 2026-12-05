@@ -2,7 +2,7 @@
 
 Bare-metal **Swift 6.4 + Metal 4.0 / `MetalPerformancePrimitives` (`MPP`)** omnimodal embedding engine (`BidirLMMetal`, **macOS 26.2+** across **M1–M6+**) for **[BidirLM/BidirLM-Omni-2.5B-Embedding](https://huggingface.co/BidirLM/BidirLM-Omni-2.5B-Embedding) (Apache-2.0)** — jointly embedding **text, images, multi-frame video, audio, and interleaved multimodal prompts** into a shared 2048-dimensional space with zero Python, zero PyTorch, and zero CoreML static-shape constraints.
 
-Designed as a sibling project to `H2O-Lightning-4B` (`H2OLightningMetal`), sharing the same single-file zero-copy `mmap` weight architecture, precompiled Metal 4.0 / MPP shader library, M1–M6 cross-chip `MetalDeviceProfile`, and verification-gate discipline.
+Built around a single-file zero-copy `mmap` weight architecture (`BIDIRM01`), a precompiled Metal 4.0 / MPP shader library, an M1–M6 cross-chip `MetalDeviceProfile`, and end-to-end verification gates against the upstream PyTorch oracle.
 
 ## Measured Performance — Pure Metal 4 (`BidirLMMetal`) vs PyTorch MPS BF16 (M4 Max, 40-Core GPU)
 
@@ -35,10 +35,20 @@ Designed as a sibling project to `H2O-Lightning-4B` (`H2OLightningMetal`), shari
 
 ## Choosing Between the Two Metal Weight Profiles
 
-| Bundle | Recipe | File Size | Active Backbone | Heldout Mean Cosine vs Oracle | Cross-Modal Top-1 | Best For |
+Pre-packed release bundles (weights, tokenizer, configs, receipts, and `SHA256SUMS`) are published on Hugging Face:
+
+| Bundle / Hugging Face Repo | Recipe | File Size | Active Backbone | Heldout Mean Cosine vs Oracle | Cross-Modal Top-1 | Best For |
 |---|---|---:|---:|---:|---:|---|
-| **`BidirLM-Omni-2.5B-Metal`** | `affine_q8_g32` (`341× int8`, `int8_g32` towers) | **`2.390 GiB`** | **`1.395 GiB`** | **`0.999542`** (min `0.999117`) | **100%** | **Default for all Macs (8 GB+)** — near-lossless retrieval cosine similarity across text, image, audio, and mixed prompts |
-| **`BidirLM-Omni-2.5B-Metal-Compact`** | `affine_q4_q8_down8_g32` (`293× int8`, `48× uint4`, `int8_g32` towers) | **`2.144 GiB`** | **`1.148 GiB`** | **`0.994128`** (min `0.991501`) | **100%** | Tight 8 GB memory budgets, bandwidth-bound Base/Pro chips, and M5/M6 native `uint4b_format` NAX |
+| **[`1of2/bidirlm-omni-2.5b-metal-q8`](https://huggingface.co/1of2/bidirlm-omni-2.5b-metal-q8)** (`BidirLM-Omni-2.5B-Metal`) | `affine_q8_g32` (`341× int8`, `int8_g32` towers) | **`2.390 GiB`** | **`1.395 GiB`** | **`0.999542`** (min `0.999117`) | **100%** | **Default for all Macs (8 GB+)** — near-lossless retrieval cosine similarity across text, image, audio, and mixed prompts |
+| **[`1of2/bidirlm-omni-2.5b-metal-q4-compact`](https://huggingface.co/1of2/bidirlm-omni-2.5b-metal-q4-compact)** (`BidirLM-Omni-2.5B-Metal-Compact`) | `affine_q4_q8_down8_g32` (`293× int8`, `48× uint4`, `int8_g32` towers) | **`2.144 GiB`** | **`1.148 GiB`** | **`0.994128`** (min `0.991501`) | **100%** | Tight 8 GB memory budgets, bandwidth-bound Base/Pro chips, and M5/M6 native `uint4b_format` NAX |
+
+```bash
+# Standard Q8 (recommended)
+hf download 1of2/bidirlm-omni-2.5b-metal-q8 --local-dir exports/release/BidirLM-Omni-2.5B-Metal
+
+# Compact Q4/Q8
+hf download 1of2/bidirlm-omni-2.5b-metal-q4-compact --local-dir exports/release/BidirLM-Omni-2.5B-Metal-Compact
+```
 
 *(Need FP16 vision/audio towers instead of `int8_g32`? Run `python scripts/pack_metal_weights.py --recipe affine_q8_g32 --fp16-towers` — verified at `0.99991` Vision / `0.99999` FP32 Audio / `0.99958` Heldout cosine, `2.993 GiB`.)*
 
