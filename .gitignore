@@ -15,5 +15,7 @@ work/
 *.npz
 *.wav
 .DS_Store
+.build/
+.swiftpm/
 swift/.build/
 swift/.swiftpm/

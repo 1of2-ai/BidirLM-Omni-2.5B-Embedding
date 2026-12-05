@@ -67,6 +67,14 @@ hf download 1of2/bidirlm-omni-2.5b-metal-q4-compact --local-dir exports/release/
 
 ## Quick Usage (Swift 6.4, Pure Metal 4, macOS 26.2+)
 
+Add the SwiftPM dependency in `Package.swift`:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/1of2-ai/BidirLM-Omni-2.5B-Embedding", from: "1.0.0"),
+]
+```
+
 ```swift
 import BidirLMMetal
 
@@ -110,40 +118,40 @@ try await embedder.releaseTransientMemoryAsync(resetBackboneArena: false)
 ./swift/build_metallib.sh --verify-archs
 
 # Run all 25 Swift host, kernel, video, batched-tower, async & cross-chip tests
-cd swift && swift test
+swift test
 
 # Build release CLI and run startup cross-modal probe or benchmark (including custom media)
 swift build -c release
-.build/release/bidirlm-cli probe --bundle ../exports/release/BidirLM-Omni-2.5B-Metal
-.build/release/bidirlm-cli bench --bundle ../exports/release/BidirLM-Omni-2.5B-Metal \
-  --image ../work/fixtures/images/blue_256.png \
-  --audio ../work/fixtures/audio/long_9p5s.wav
+.build/release/bidirlm-cli probe --bundle exports/release/BidirLM-Omni-2.5B-Metal
+.build/release/bidirlm-cli bench --bundle exports/release/BidirLM-Omni-2.5B-Metal \
+  --image work/fixtures/images/blue_256.png \
+  --audio work/fixtures/audio/long_9p5s.wav
 
 # Simulate 8 GB M1 Base or M5 Max native NAX profile
 .build/release/bidirlm-cli probe \
-  --bundle ../exports/release/BidirLM-Omni-2.5B-Metal-Compact \
+  --bundle exports/release/BidirLM-Omni-2.5B-Metal-Compact \
   --profile m1-base
 
 .build/release/bidirlm-cli probe \
-  --bundle ../exports/release/BidirLM-Omni-2.5B-Metal-Compact \
+  --bundle exports/release/BidirLM-Omni-2.5B-Metal-Compact \
   --profile m5-max --nax-mode native
 
 # Embed any ordered sequence of text, images, videos (.mp4/.mov), and/or audio directly from CLI
 .build/release/bidirlm-cli embed \
-  --bundle ../exports/release/BidirLM-Omni-2.5B-Metal \
-  --image ../work/fixtures/images/landscape_640x360.png \
+  --bundle exports/release/BidirLM-Omni-2.5B-Metal \
+  --image work/fixtures/images/landscape_640x360.png \
   --video /path/to/clip.mp4 --video-fps 2 \
-  --audio ../work/fixtures/audio/short_0p5s.wav \
+  --audio work/fixtures/audio/short_0p5s.wav \
   --text "Geometric scene paired with video and an A-major chord." \
   --normalize
 
 # Stream JSONL batches over stdin/stdout with batched Vision/Audio towers & packed GPU backbone
 printf '%s\n%s\n%s\n' \
   '{"id":"q1","text":"A red square"}' \
-  '{"id":"img1","image":"../work/fixtures/images/red_256.png"}' \
+  '{"id":"img1","image":"work/fixtures/images/red_256.png"}' \
   '{"id":"vid1","video":"/path/to/clip.mp4","fps":2.0}' \
   | .build/release/bidirlm-cli embed-batch \
-      --bundle ../exports/release/BidirLM-Omni-2.5B-Metal \
+      --bundle exports/release/BidirLM-Omni-2.5B-Metal \
       --batch-size 16 --normalize
 ```
 

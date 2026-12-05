@@ -24,7 +24,7 @@ let package = Package(
     targets: [
         .target(
             name: "BidirLMHost",
-            path: "Sources/BidirLMHost",
+            path: "swift/Sources/BidirLMHost",
             linkerSettings: [
                 .linkedFramework("Accelerate"),
                 .linkedFramework("AVFoundation"),
@@ -35,7 +35,7 @@ let package = Package(
         .target(
             name: "BidirLMMetal",
             dependencies: ["BidirLMHost"],
-            path: "Sources/BidirLMMetal",
+            path: "swift/Sources/BidirLMMetal",
             exclude: ["Shaders"],
             resources: [
                 .copy("Resources/BidirLMShaders.metallib")
@@ -48,17 +48,17 @@ let package = Package(
         .executableTarget(
             name: "BidirLMCLI",
             dependencies: ["BidirLMMetal"],
-            path: "Sources/BidirLMCLI"
+            path: "swift/Sources/BidirLMCLI"
         ),
         .testTarget(
             name: "BidirLMHostTests",
             dependencies: ["BidirLMHost"],
-            path: "Tests/BidirLMHostTests"
+            path: "swift/Tests/BidirLMHostTests"
         ),
         .testTarget(
             name: "BidirLMMetalTests",
             dependencies: ["BidirLMMetal", "BidirLMHost"],
-            path: "Tests/BidirLMMetalTests"
+            path: "swift/Tests/BidirLMMetalTests"
         ),
     ]
 )
